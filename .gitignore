@@ -5,6 +5,12 @@ desktop.ini
 .vscode/
 .idea/
 
+# Agent instructions for this repository. They describe how the maintainer's
+# assistant works (local rules, machine paths, the "release only on the owner's
+# word" gate) and are not part of the published project, so they stay out of the
+# public repository on purpose.
+AGENTS.md
+
 # Release artifacts: built by build-release.ps1, never committed.
 dist/
 discord-media-hosts-fix.zip
