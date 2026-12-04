@@ -157,7 +157,7 @@ function New-Variant {
         }
     }
     if ($FastWinwsWait) {
-        $code = $code.Replace('$bypassStartWaitSec = 30', '$bypassStartWaitSec = 1')
+        $code = $code.Replace('$bypassStartWaitSec = 40', '$bypassStartWaitSec = 1')
     }
 
     $stubs = @"
@@ -329,6 +329,15 @@ function Has {
     return [bool](@($Result.Lines | Where-Object { $_.Contains($Needle) }).Count -gt 0)
 }
 
+# The last line a person can see, ignoring the blank line the finished run prints
+# above its marker.
+function Last-NonEmptyLine {
+    param([object[]]$Lines)
+    $clean = @($Lines | Where-Object { $null -ne $_ -and ([string]$_).Trim() -ne '' })
+    if ($clean.Count -eq 0) { return '' }
+    return [string]$clean[-1]
+}
+
 function New-HostsFile {
     param([string]$Path, [string]$Text, [switch]$Bom)
     $enc = [System.Text.UTF8Encoding]::new([bool]$Bom)
@@ -443,6 +452,11 @@ Check 'static: CHANGELOG has this version' ($changelog.Contains("## [$appVersion
 
 $r = Invoke-Script $srcPath @('-Version')
 Check 'version: exit 0 and prints the AppVersion' ($r.Exit -eq 0 -and (Has $r $appVersion)) ($r.Lines -join ' | ')
+Check 'progress: -Version also closes with the Done marker' `
+    ((Last-NonEmptyLine $r.Lines) -eq 'Done - you can close this window.') `
+    ((Last-NonEmptyLine $r.Lines))
+Check 'progress: the title is best effort and cannot break a redirected run' `
+    ($src -match '(?s)function Set-WindowTitle\s*\{.*?try\s*\{.*?WindowTitle.*?\}\s*catch\s*\{\s*\}')
 
 # ---------- the .bat entry point must actually run ----------
 # cmd parses a whole parenthesised block before running any of it: one unescaped
@@ -613,6 +627,9 @@ New-HostsFile $hosts $plainHosts
 $before = File-Hash $hosts
 $r = Invoke-Script $write @('-NoZapret', '-HostsFile', $hosts, '-IgnoreVpn', '-DryRun')
 Check 'write: dry run shows the block, changes nothing' ($r.Exit -eq 0 -and (Has $r 'resulting hosts (dry run') -and (File-Hash $hosts) -eq $before)
+Check 'progress: a dry run ends with the dry-run Done marker' `
+    ($r.Exit -eq 0 -and (Last-NonEmptyLine $r.Lines) -eq 'Done (dry run) - nothing was changed.') `
+    ((Last-NonEmptyLine $r.Lines))
 
 $noAlive = New-Variant -Name 'no-alive' -Media 'dead' -AliveEmpty -Runner '@()'
 New-HostsFile $hosts $plainHosts
@@ -626,6 +643,9 @@ $withBlock = "# >>> discord-media-pin (auto) >>>`r`n162.159.141.232 media.discor
 New-HostsFile $hosts $withBlock
 $r = Invoke-Script $remove @('-Remove', '-HostsFile', $hosts)
 Check 'remove: block gone, other lines kept' ($r.Exit -eq 0 -and (Count-Lines $hosts 'discord-media-pin') -eq 0 -and (Count-Lines $hosts '127\.0\.0\.1 localhost') -eq 1) ("exit=$($r.Exit)")
+Check 'remove: ends with the pins-removed Done marker' `
+    ((Last-NonEmptyLine $r.Lines) -eq 'Done - the pins are removed.') `
+    ((Last-NonEmptyLine $r.Lines))
 Check 'remove: backup created' ((@(Get-ChildItem -Path ("{0}.bak-*" -f $hosts))).Count -ge 1)
 
 New-HostsFile $hosts $plainHosts
@@ -1151,6 +1171,25 @@ Check 'probe: the addresses that did not answer are not pinned' `
     ((Count-Lines $hosts 'cdn\.discordapp\.com') -eq 2)
 $firstHash = File-Hash $hosts
 
+# The window must show work before the first long probe, not only after the
+# whole 5-address host check has finished.
+$startAt = -1
+$firstProbeAt = -1
+for ($i = 0; $i -lt $r.Lines.Count; $i++) {
+    if ($r.Lines[$i] -eq 'Working - usually 1-3 minutes. Do not close this window until you see Done.') { $startAt = $i }
+    if ($r.Lines[$i] -like '*checking 1/5 162.159.128.232*') { $firstProbeAt = $i }
+}
+Check 'progress: the start line comes before the first address probe' `
+    ($r.Exit -eq 0 -and $startAt -ge 0 -and $firstProbeAt -gt $startAt) `
+    ("start=$startAt probe=$firstProbeAt")
+Check 'progress: a successful run ends with Done - you can close this window.' `
+    ($r.Exit -eq 0 -and (Last-NonEmptyLine $r.Lines) -eq 'Done - you can close this window.') `
+    ((Last-NonEmptyLine $r.Lines))
+$captured = ($r.Lines -join "`n")
+Check 'progress: captured output has no carriage return or backspace' `
+    ($captured.IndexOf([char]13) -lt 0 -and $captured.IndexOf([char]8) -lt 0) `
+    ("cr=$($captured.IndexOf([char]13)) bs=$($captured.IndexOf([char]8))")
+
 # Five of five answer: nothing is pinned and the hosts file is left alone.
 $probeAll = New-Variant -Name 'probe-all' -SystemFile -RealHostProbe -FakeProbes `
     -DnsIps $fiveDns -AliveIps $fiveDns -Runner '@()'
@@ -1162,6 +1201,11 @@ Check 'probe: 5 of 5 answering -> not pinned' `
      (Has $r 'cdn.discordapp.com: all 5 answered - not pinned') -and
      (Count-Lines $hosts 'cdn\.discordapp\.com') -eq 0 -and
      (File-Hash $hosts) -eq $before) `
+    ("exit=$($r.Exit)")
+Check 'progress: each address is announced before its probe' `
+    ($r.Exit -eq 0 -and
+     (Has $r 'checking 1/5 162.159.128.232') -and
+     (Has $r 'checking 5/5 162.159.132.232')) `
     ("exit=$($r.Exit)")
 
 # None answers: no pin and a concrete next step instead of a blind config sweep.
@@ -1177,6 +1221,9 @@ Check 'probe: 0 of 5 answering -> not pinned and names the next step' `
      (Count-Lines $hosts 'cdn\.discordapp\.com') -eq 0 -and
      (File-Hash $hosts) -eq $before) `
     ("exit=$($r.Exit)")
+Check 'progress: a refused run ends with Stopped - see Next step above.' `
+    ($r.Exit -eq 2 -and (Last-NonEmptyLine $r.Lines) -eq 'Stopped - see Next step above.') `
+    ((Last-NonEmptyLine $r.Lines))
 
 # The same five answers in the opposite order: same set of pins. This is the bug
 # the old one-sample check had - whichever address DNS returned first decided.

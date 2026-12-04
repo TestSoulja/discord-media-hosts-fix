@@ -6,7 +6,7 @@ The script checks that no VPN is carrying the traffic, starts your zapret config
 
 > **This is a one-time fix.** Run it once and you are done. After that, start zapret the way you always did — `general.bat`, `service.bat` or your shortcut — and open Discord normally. Run this file again only if images break again. It is **not** a Discord launcher and **not** an everyday step. The full explanation is in [Everyday use](#everyday-use--this-file-is-not-a-discord-launcher).
 
-**Version 1.11.0** · [Changelog](CHANGELOG.md) · [Releases](https://github.com/TestSoulja/discord-media-hosts-fix/releases)
+**Version 1.11.1** · [Changelog](CHANGELOG.md) · [Releases](https://github.com/TestSoulja/discord-media-hosts-fix/releases)
 
 * [Русское описание — ниже](#русский)
 
@@ -43,8 +43,10 @@ D:\zapret\
 **3. Run:** double-click `fix-discord-media.bat`.
 
 1. Windows asks for administrator rights — click **Yes**.
-2. Wait 10–60 seconds: it starts zapret, checks the media CDN, and switches to another config by itself if the first one does not get through. No questions.
+2. Wait usually 1–3 minutes: it starts zapret, checks the media CDN, and switches to another config by itself if the first one does not get through. No questions.
 3. Discord restarts by itself if the pins changed. Images load.
+
+While it works, the window title says `working`; at the end it says `done` (or `stopped`) and the last line is `Done - you can close this window.` Close the window only after that line.
 
 **That was the one-time part.** The pinned addresses stay in `hosts` after reboots. From now on start zapret the way you always did (`general.bat`, `service.bat`, or your shortcut) and open Discord normally. This file is only needed again when images break: it re-probes and re-pins. Keep the minimized zapret window open: closing it stops the bypass.
 
@@ -77,7 +79,7 @@ Two valid ways to start zapret — pick one:
 
 | | Everyday launcher (`general.bat`, shortcut) | This file |
 |---|---|---|
-| Start time | instant | 10–60 s: it probes before starting Discord |
+| Start time | instant | 1–3 minutes: it probes before starting Discord |
 | If the provider changes and the config stops working | images break silently, you find out later | switches config by itself until one works |
 | If the pinned addresses rotate | nothing happens, you re-pin manually | re-probes and re-pins on the spot |
 | Restarts Discord | no | only when it has something new to pick up: new addresses, a started/replaced bypass, or `-RestartDiscord` |
@@ -313,7 +315,7 @@ This is a versioned project, not a loose set of scripts.
 - Release checklist: bump `$AppVersion` → update the version line in README → add a CHANGELOG entry → commit → tag `v<version>` → push the tag.
 - Manual fallback: `powershell -ExecutionPolicy Bypass -File .\build-release.ps1 -Tag v<version>`, then upload `dist/discord-media-hosts-fix.zip` and `dist/SHA256SUMS` to the release.
 
-The current release is **v1.11.0**.
+The current release is **v1.11.1**.
 
 Version 1.10.0 never started: an unescaped `)` in the missing-`.ps1` message closed the `.bat` block and cmd rejected the whole file (`then was unexpected at this time`). If you have 1.10.0, replace it with 1.10.1. The 1.10.0 page stays up with its own archive and a warning at the top; 1.10.1 is a separate release, not a re-upload.
 
@@ -366,8 +368,10 @@ D:\zapret\
 **3. Запуск:** двойной клик по `fix-discord-media.bat`.
 
 1. Windows спросит права администратора — **Да**.
-2. Подождите 10–60 секунд (если `curl.exe` старше 7.66, проверка идёт по одному адресу и занимает дольше): скрипт запустит zapret, проверит медиа-CDN и сам переключится на другой конфиг, если через первый ничего не проходит. Вопросов не задаёт — единственное исключение: выбор при включённом VPN (см. ниже).
+2. Подождите обычно 1–3 минуты (если `curl.exe` старше 7.66, проверка идёт по одному адресу и занимает дольше): скрипт запустит zapret, проверит медиа-CDN и сам переключится на другой конфиг, если через первый ничего не проходит. Вопросов не задаёт — единственное исключение: выбор при включённом VPN (см. ниже).
 3. Discord перезапустится сам, если пины изменились или обход был запущен/сменён при уже открытом клиенте. Картинки загрузятся.
+
+Пока идёт работа, в заголовке окна написано `working`; в конце — `done` (или `stopped`), а последняя строка — `Done - you can close this window.` Закрывайте окно только после неё.
 
 **Это и была одноразовая часть.** Закреплённые адреса остаются в `hosts` после перезагрузок. Дальше запускайте zapret как раньше — `general.bat`, `service.bat` или ярлыком — и открывайте Discord как обычно. Этот файл нужен снова только если картинки опять отвалились: он заново проверит адреса и перепишет блок. Свёрнутое окно zapret не закрывайте: закрыли — обход выключился.
 
@@ -400,7 +404,7 @@ This file is not a Discord launcher: open Discord from its usual shortcut.
 
 | | Обычный запуск (`general.bat`, ярлык) | Этот файл |
 |---|---|---|
-| Время старта | мгновенно | 10–60 с: сначала проверка, потом Discord |
+| Время старта | мгновенно | 1–3 минуты: сначала проверка, потом Discord |
 | Провайдер сменил DPI, конфиг перестал работать | картинки тихо отваливаются, узнаёте позже | сам перебирает конфиги, пока один не заработает |
 | Адреса Cloudflare сменились | ничего не происходит, перепиннинг вручную | сразу перепроверяет и переписывает |
 | Перезапуск Discord | нет | только если есть что подхватить: новые адреса, запущенный/сменённый обход или `-RestartDiscord` |
@@ -576,6 +580,6 @@ This one works - keeping it.
 - Порядок выпуска: поднять `$AppVersion` → обновить строку версии в README → добавить запись в CHANGELOG → коммит → тег `v<версия>` → пуш тега.
 - Запасной путь: `powershell -ExecutionPolicy Bypass -File .\build-release.ps1 -Tag v<версия>`, затем загрузить `dist/discord-media-hosts-fix.zip` и `dist/SHA256SUMS` в релиз.
 
-Текущий релиз — **v1.11.0**.
+Текущий релиз — **v1.11.1**.
 
 Версия 1.10.0 не запускалась: незаэкранированная `)` в сообщении об отсутствующем `.ps1` закрывала блок `.bat`, и cmd отвергал весь файл (`then was unexpected at this time`). Если у вас 1.10.0 — замените её на 1.10.1. Страница 1.10.0 остаётся со своим архивом и предупреждением сверху; 1.10.1 — отдельный релиз, а не перезаливка.

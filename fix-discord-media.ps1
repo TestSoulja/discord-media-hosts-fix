@@ -124,8 +124,34 @@ param(
     [string[]]$ExtraIPs = @()
 )
 
+# Console output is plain lines only: no carriage returns, no ANSI, no spinner.
+# That keeps redirected logs and the test harness byte-stable. The title is a
+# best effort: with redirected output there is no window, and that must never
+# break a run.
+function Set-WindowTitle {
+    param([string]$Text)
+    try {
+        if ($Host -and $Host.UI -and $Host.UI.RawUI) { $Host.UI.RawUI.WindowTitle = $Text }
+    }
+    catch { }
+}
+
+function Write-Step {
+    param([string]$Text, [string]$Color = 'Gray')
+    Write-Host $Text -ForegroundColor $Color
+}
+
+# The final line of every run. A person who only sees the tail of the window
+# still learns whether the work finished, and the title says the same.
+function Write-Finish {
+    param([string]$Text, [string]$Color = 'Green', [string]$Title = 'done')
+    Write-Step ''
+    Write-Step $Text $Color
+    Set-WindowTitle ("Discord media fix - {0}" -f $Title)
+}
+
 # Single source of truth for the version. Keep in sync with CHANGELOG.md.
-$AppVersion = '1.11.0'
+$AppVersion = '1.11.1'
 
 $ErrorActionPreference = 'Stop'
 
@@ -135,6 +161,7 @@ if ($NoRestartDiscord) { $NoRestart = $true }
 
 if ($Version) {
     "fix-discord-media $AppVersion"
+    Write-Finish 'Done - you can close this window.' 'Green' 'done'
     return
 }
 
@@ -193,12 +220,7 @@ $tlsInterceptors = '(?i)kaspersky|eset|avast|avg|bitdefender|dr\.?web|avira|como
 # How long a started config gets to show the bypass process before the start
 # counts as failed. Tests shorten it; 30 s is what a real machine needs with
 # antivirus.
-$bypassStartWaitSec = 30
-
-function Write-Step {
-    param([string]$Text, [string]$Color = 'Gray')
-    Write-Host $Text -ForegroundColor $Color
-}
+$bypassStartWaitSec = 40
 
 function Test-Admin {
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -311,6 +333,7 @@ function Start-ZapretConfig {
 
     Stop-Winws
     Write-Step ("Starting the bypass: {0}" -f (Split-Path -Leaf $Path)) 'Gray'
+    Write-Step ("Waiting for the bypass process - up to {0} s." -f $bypassStartWaitSec) 'Gray'
     Start-Process -FilePath $Path -WorkingDirectory (Split-Path -Parent $Path) | Out-Null
 
     $deadline = (Get-Date).AddSeconds($bypassStartWaitSec)
@@ -719,6 +742,7 @@ function Test-MediaAlive {
     if (-not $Addresses -or $Addresses.Count -eq 0) { return $false }
     for ($attempt = 1; $attempt -le $Attempts; $attempt++) {
         foreach ($ip in $Addresses) {
+            Write-Step ("  checking {0} (up to {1} s)" -f $ip, $TimeoutSec) 'Gray'
             if ((Test-MediaEndpoint -ResolveTo $ip -HostName $HostName -TimeoutSec $TimeoutSec) -eq 'ok') {
                 return $true
             }
@@ -907,7 +931,10 @@ function Get-HostProbe {
     }
 
     $rows = @()
+    $index = 0
     foreach ($ip in $addresses) {
+        $index++
+        Write-Step ("  checking {0}/{1} {2} (up to {3} s)" -f $index, $addresses.Count, $ip, $MaxTimeSec) 'Gray'
         $rows += Get-AddressProbe -Ip $ip -HostName $Name -ConnectTimeoutSec $ConnectTimeoutSec -MaxTimeSec $MaxTimeSec
     }
 
@@ -1178,6 +1205,8 @@ function Write-Summary {
 function Test-ControlHost {
     param([string]$HostName = 'discord.com', [int]$TimeoutSec = 8)
 
+    Write-Step ("  checking {0} (up to {1} s)" -f $HostName, $TimeoutSec) 'Gray'
+
     if (-not (Test-Path -LiteralPath $curlPath)) { return 'dns' }
 
     $saved = $ErrorActionPreference
@@ -1387,6 +1416,7 @@ function Get-AliveAddresses {
         if ($oneByOne -ge $fallbackLimit) { break }
         $oneByOne++
 
+        Write-Step ("  probing {0} (up to {1} s)" -f $ip, $TimeoutSec) 'Gray'
         $result = Test-MediaEndpoint -ResolveTo $ip -HostName $HostName -TimeoutSec $TimeoutSec
         if ($result -eq 'ok') {
             $alive.Add($ip)
@@ -1416,6 +1446,7 @@ function Get-BlockDiagnosis {
     param([string[]]$Addresses, [int]$TimeoutMs = 6000)
 
     foreach ($ip in $Addresses) {
+        Write-Step ("  checking TCP 443 to {0} (up to {1} s)" -f $ip, [int]($TimeoutMs / 1000)) 'Gray'
         if (Test-TcpPort -Address $ip -TimeoutMs $TimeoutMs) { return "name|$ip" }
     }
     return 'blackhole'
@@ -1517,10 +1548,15 @@ function Restart-DiscordClient {
 
 Write-Step ''
 Write-Step ("=== Discord media hosts fix v{0} (zapret + hosts) ===" -f $AppVersion) 'Cyan'
+Set-WindowTitle 'Discord media fix - working'
+Write-Step 'Working - usually 1-3 minutes. Do not close this window until you see Done.' 'Cyan'
+Write-Step 'Идёт работа, не закрывайте окно до надписи Done. Обычно 1-3 минуты,' 'Cyan'
+Write-Step 'дольше — если придётся перебирать конфиги.' 'Cyan'
 
 if ($NoRestart -and $RestartDiscord) {
     Write-Step 'Use either -NoRestart or -RestartDiscord, not both.' 'Red'
     Write-Step 'Nothing was changed.' 'Yellow'
+    Write-Finish 'Stopped - nothing was changed.' 'Yellow' 'stopped'
     exit 1
 }
 
@@ -1540,11 +1576,13 @@ if ($Remove) {
             Write-Step ''
             Write-Step 'Dry run: Discord would be restarted afterwards.' 'Yellow'
         }
+        Write-Finish 'Done (dry run) - nothing was changed.' 'Cyan' 'done'
         return
     }
 
     if ($newText -eq $current.Text) {
         Write-Step 'No pin block found - hosts not changed.' 'Green'
+        Write-Finish 'Done - the pins are removed.' 'Green' 'done'
         return
     }
 
@@ -1558,6 +1596,7 @@ if ($Remove) {
             Write-Step 'The pin block came back right after it was removed.' 'Red'
             Write-Step 'Something protects the hosts file (an antivirus or "Controlled folder access").' 'Red'
             Write-Step ("Backup before the change: {0}" -f $backup) 'Gray'
+            Write-Finish 'Stopped - see Next step above.' 'Red' 'stopped'
             exit 1
         }
 
@@ -1568,11 +1607,13 @@ if ($Remove) {
         else {
             Write-Step 'Restart Discord for the change to take effect.' 'Gray'
         }
+        Write-Finish 'Done - the pins are removed.' 'Green' 'done'
     }
     catch {
         Write-Step ''
         Write-Step "Could not write hosts: $($_.Exception.Message)" 'Red'
         Write-Step 'Usually Microsoft Defender "Controlled folder access" - allow the change for a minute.' 'Yellow'
+        Write-Finish 'Stopped - see Next step above.' 'Red' 'stopped'
         exit 1
     }
     return
@@ -1582,6 +1623,7 @@ if ($Remove) {
 if ($isSystemFile -and -not (Test-Admin)) {
     Write-Step 'Administrator rights are required to edit the hosts file.' 'Red'
     Write-Step 'Run fix-discord-media.bat (it asks for elevation) or start PowerShell as administrator.' 'Yellow'
+    Write-Finish 'Stopped - see Next step above.' 'Red' 'stopped'
     exit 1
 }
 
@@ -1642,6 +1684,7 @@ if ($vpnDefault) {
             Write-Step 'Turn the VPN off and run this file again.' 'Cyan'
             Write-Step 'If Discord already works on this VPN, you do not need this fix at all.' 'Cyan'
             Write-Step 'If only Discord should go around the tunnel, set up split tunneling and run again.' 'Cyan'
+            Write-Finish 'Stopped - see Next step above.' 'Red' 'stopped'
             exit 3
         }
     }
@@ -1722,6 +1765,7 @@ if (-not $NoZapret) {
                 Write-Step ''
                 Write-Step 'Run the script without arguments to pick one interactively,' 'Gray'
                 Write-Step 'or pass -Config "name.bat".' 'Gray'
+                Write-Finish 'Done - you can close this window.' 'Green' 'done'
                 return
             }
 
@@ -1734,6 +1778,7 @@ if (-not $NoZapret) {
                 if (-not $zapretConfig) {
                     Write-Step "Config not found: $Config" 'Red'
                     Write-Step 'Run with -ShowConfigs to see what is available.' 'Yellow'
+                    Write-Finish 'Stopped - see Next step above.' 'Red' 'stopped'
                     exit 1
                 }
             }
@@ -1748,6 +1793,7 @@ if (-not $NoZapret) {
                     if ($null -eq $picked) {
                         Write-Step ''
                         Write-Step 'Cancelled - nothing was changed.' 'Yellow'
+                        Write-Finish 'Done - nothing was changed.' 'Yellow' 'done'
                         exit 0
                     }
                     $zapretConfig = $picked
@@ -1851,7 +1897,7 @@ if ($zapretConfig) {
                 for ($i = 0; $i -lt $limit; $i++) {
                     $candidate = $order[$i]
                     Write-Step ''
-                    Write-Step ("Trying config {0} of {1}: {2}" -f ($i + 1), $limit, (Split-Path -Leaf $candidate)) 'Cyan'
+                    Write-Step ("Trying config {0}/{1}: {2} - up to a minute" -f ($i + 1), $limit, (Split-Path -Leaf $candidate)) 'Cyan'
 
                     if (-not (Start-ZapretConfig -Path $candidate)) { continue }
                     $lastStarted = $candidate
@@ -2064,6 +2110,7 @@ if ($needFix) {
         }
         $candidates = @($candidates | Where-Object { $_ } | Select-Object -Unique)
 
+        Write-Step ("Probing {0} candidate addresses in parallel - up to 30 s." -f $candidates.Count) 'Gray'
         $alive = @(Get-AliveAddresses -Candidates $candidates -HostName $probeHost -TimeoutSec 6)
 
         if ($alive.Count -eq 0 -and (Test-Path -LiteralPath $curlPath)) {
@@ -2073,6 +2120,7 @@ if ($needFix) {
             Write-Step ''
             Write-Step 'Nothing yet - trying again with a longer wait (slow connections need it).' 'Gray'
             $retry = @($candidates | Select-Object -First 12)
+            Write-Step ("Trying the first {0} again with up to 12 s each." -f $retry.Count) 'Gray'
             $alive = @(Get-AliveAddresses -Candidates $retry -HostName $probeHost -TimeoutSec 12 -Wanted 4)
         }
     }
@@ -2220,6 +2268,7 @@ if ($needFix) {
             -HostsState 'unchanged - no dead address was pinned' `
             -StillBroken 'the Discord media hosts are still blocked' `
             -NextStep $summaryNext
+        Write-Finish 'Stopped - see Next step above.' 'Red' 'stopped'
         exit 2
     }
 
@@ -2239,6 +2288,7 @@ if ($needFix) {
                 -HostsState 'unchanged - nothing is pinned without a check' `
                 -StillBroken 'nothing could be checked because curl.exe is missing' `
                 -NextStep 'restore curl.exe (it ships with Windows 10 1803+), then run this file again'
+            Write-Finish 'Stopped - see Next step above.' 'Red' 'stopped'
             exit 2
         }
 
@@ -2273,6 +2323,7 @@ if ($needFix) {
             }
             if ($matched.Count -eq 0) {
                 Write-Step ("  {0}: no answer from the first addresses - trying the range for this host" -f $entry.Name) 'Gray'
+                Write-Step ("Probing {0} candidate addresses for {1} - up to 30 s." -f @($candidates).Count, $entry.Name) 'Gray'
                 $matched = @(Get-AliveAddresses -Candidates $candidates -HostName $entry.Name -TimeoutSec 6 -Wanted 4)
             }
         }
@@ -2369,6 +2420,7 @@ if ($needFix) {
                 Write-Step 'Something protects the hosts file (an antivirus or "Controlled folder access"),' 'Red'
                 Write-Step 'so the fix cannot stay. Allow the change and run this file again.' 'Yellow'
                 Write-Step ("Backup of the file before the write: {0}" -f $backup) 'Gray'
+                Write-Finish 'Stopped - see Next step above.' 'Red' 'stopped'
                 exit 1
             }
 
@@ -2382,6 +2434,7 @@ if ($needFix) {
             if ($isSystemFile -and -not $DryRun -and (Test-Path -LiteralPath $curlPath)) {
                 $unserved = @()
                 foreach ($name in $pinnedNames) {
+                    Write-Step ("  checking {0} through hosts (up to 8 s)" -f $name) 'Gray'
                     $probe = Get-HttpsProbe -HostName $name -TimeoutSec 8 -Path '/attachments/0/0/probe.png'
                     if ($probe.State -eq 'ok' -and @('403', '421') -notcontains $probe.Http) { continue }
                     $why = 'no answer'
@@ -2399,6 +2452,7 @@ if ($needFix) {
                     Write-Step 'check that the VPN is off and the bypass is running.' 'Yellow'
                     Write-Step ("Backup of the file before the write: {0}" -f $backup) 'Gray'
                     Write-Step 'Undo: remove-pins.bat' 'Gray'
+                    Write-Finish 'Stopped - see Next step above.' 'Red' 'stopped'
                     exit 1
                 }
             }
@@ -2425,6 +2479,7 @@ if ($needFix) {
             Write-Step ''
             Write-Step "Could not write hosts: $($_.Exception.Message)" 'Red'
             Write-Step 'Usually Microsoft Defender "Controlled folder access" - allow the change for a minute.' 'Yellow'
+            Write-Finish 'Stopped - see Next step above.' 'Red' 'stopped'
             exit 1
         }
     }
@@ -2521,6 +2576,7 @@ if ($DryRun) {
     Write-Summary -Diag $diag -VpnState $vpnState -HostsState $hostsState `
         -StillBroken $stillBroken `
         -NextStep 'run this file without -DryRun to apply the result'
+    Write-Finish 'Done (dry run) - nothing was changed.' 'Cyan' 'done'
     return
 }
 
@@ -2554,7 +2610,7 @@ Write-Step 'then open Discord from its normal shortcut. You do not need this fil
 Write-Step 'Run this file again only when Discord images break: it re-probes and re-pins.' 'Gray'
 Write-Step 'Want the bypass checked on every start? Start zapret with this file instead:' 'Cyan'
 Write-Step 'it picks a working config by itself and re-pins if the addresses rotate.' 'Cyan'
-Write-Step 'That start is a little slower (10-60 s) - the check runs every time.' 'DarkGray'
+Write-Step 'That start is a little slower (1-3 minutes) - the check runs every time.' 'DarkGray'
 Write-Step 'A VPN must be off for Discord: this fix needs a direct connection with zapret.' 'Yellow'
 Write-Step 'Undo any time: remove-pins.bat' 'DarkGray'
 Write-Step 'Nothing stays running in the background: no service, no scheduled task, no autostart.' 'DarkGray'
@@ -2572,3 +2628,4 @@ elseif (-not (Test-Winws)) {
 }
 Write-Summary -Diag $diag -VpnState $vpnState -HostsState $hostsState `
     -StillBroken $stillBroken -NextStep $nextStep
+Write-Finish 'Done - you can close this window.' 'Green' 'done'

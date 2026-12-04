@@ -17,6 +17,26 @@ always contains exactly the three working files:
 The workflow builds it with the same Windows PowerShell as the documented local
 command, so the released archive is byte-identical to a local rebuild.
 
+## [1.11.1] - 2026-12-04
+
+### Added
+
+- **Live progress while the run works.** Every address probe is announced with
+  its position and timeout (`checking 2/5 162.159.130.233 (up to 4 s)`), every
+  config with `Trying config 3/6: ... - up to a minute`, and the parallel range
+  sweep and the wait for the bypass process with their time limits. The window
+  title says `working` while the run is busy.
+
+### Changed
+
+- **Every run ends with one explicit marker.** Success prints
+  `Done - you can close this window.`, a refusal prints
+  `Stopped - see Next step above.`, a dry run prints
+  `Done (dry run) - nothing was changed.`, and `-Remove` prints
+  `Done - the pins are removed.` The title ends as `done` or `stopped`. Plain
+  lines only: no carriage returns, ANSI codes or spinners, so redirected logs
+  and the test suite stay clean.
+
 ## [1.11.0] - 2026-12-04
 
 ### Added
