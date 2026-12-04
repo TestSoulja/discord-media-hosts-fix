@@ -17,6 +17,86 @@ always contains exactly the three working files:
 The workflow builds it with the same Windows PowerShell as the documented local
 command, so the released archive is byte-identical to a local rebuild.
 
+## [1.11.0] - 2026-12-04
+
+### Added
+
+- **A diagnostics block in the report.** Before anything is written, the run
+  compares the system resolver's answer for `media.discordapp.net` with the same
+  question asked over DoH (`https://1.1.1.1/dns-query`, through the same
+  `curl.exe`), reports whether the hosts have AAAA records and whether one of
+  them accepts TCP 443, reads the WinINET system proxy, and keeps the existing
+  TLS-interception check. Findings are stated, never silently "fixed": DNS and
+  IPv6 settings are not changed by the script.
+- **A closing summary block.** Every run ends with what was found (DNS, IPv6,
+  VPN/proxy, TLS interception), what happened to `hosts`, what is still broken,
+  and one next step. A failed run names that next step explicitly instead of
+  leaving the person to sweep every zapret config at random.
+
+### Changed
+
+- **The launch contract is the bundle's own `general*.bat`.** The config that
+  starts is the `.bat` the bundle ships (the user's choice, `general.bat` by
+  default), not an executable guessed by name. The executable search is now used
+  only to recognise the folder, name what is running and explain a failure. A
+  folder that looks like zapret but has an unknown binary is accepted in
+  hosts-only mode with that binary named, instead of being called "not zapret".
+- **Already running and service-managed bypasses are left alone.** `winws2` and
+  `winws` are both listed, and a bypass that belongs to a Windows service is
+  neither stopped nor restarted; the run says so and moves on to the hosts work.
+- **The three switches stay independent:** `-NoLaunch` never starts, stops or
+  replaces zapret, `-NoRestartDiscord` never touches the Discord client, and
+  `-NoRestart` remains the old synonym of `-NoRestartDiscord`.
+- **A host verdict is evidence, not one sample.** The four media hosts are now
+  checked per A-address: the records are queried from DNS directly (not through
+  the current `hosts` pins), and every address gets its own `--resolve` request
+  with a 3 s connect timeout and a 4 s total timeout. The verdict is "all
+  answered" (not pinned), "some answered" (pin exactly those, name the silent
+  ones) or "none answered" (not pinned, with a next step). A DNS answer order
+  change cannot flip the result, and a stale pin is dropped even when the host
+  itself answers.
+- **Pins are sorted by IP, so a repeat run is a no-op.** The same set of
+  addresses always produces the same block text. A second run with nothing to
+  change says `the address list is already correct`, writes no file, creates no
+  backup and does not restart Discord; a client restart now happens only when
+  the hosts file actually changed.
+
+## [1.10.2] - 2026-12-04
+
+### Added
+
+- **zapret 2.0.0 support.** `zapret-discord-youtube` 2.0.0 ships the zapret2 core
+  as `bin\winws2.exe` and runs the `winws2` process. The script now recognises
+  both `winws2` and `winws`, in `bin\` or in the bundle root, so detection, the
+  service check, the start wait and the config restart work on the new build as
+  well as on older ones (1.10.4 and earlier). One function returns the accepted
+  executable and process names; every lookup goes through it.
+- **`cdn.discordapp.com` is checked as a host in its own right.** Attachments
+  are served from it. Each host now gets its own decision: a host that answers
+  normally is not pinned, a broken host is pinned only when an alternative
+  address actually answers for that host, and a host with no answering address
+  is reported and left alone. A working host keeps an existing pin if it already
+  had one, so fixing one host does not unpin another.
+
+### Changed
+
+- **A bundle with an unknown binary is named, not dismissed.** If the folder
+  looks like zapret (`bin\`, `lists\` or `general*.bat`) but has no supported
+  `winws2.exe`/`winws.exe`, the script prints the executable it found and
+  continues in hosts-only mode. When zapret is not running, the output says so.
+
+### Fixed
+
+- **A healthy pin is no longer called a failure.** The post-write check asked
+  for `https://media.discordapp.net/`, and the Discord CDN answers **403** on
+  that bare root even when the node serves the name: TLS and the backend are
+  fine, attachments load, but the run ended with "the names do not answer
+  through them" and exit code 1. The check now asks for a missing attachment
+  (`/attachments/0/0/probe.png`), where Discord itself answers 404 while a node
+  that refuses the host answers 403/421. Reproduced live against
+  `162.159.141.232` and three more addresses: root 403, attachment path 404
+  with body `This content is no longer available.`
+
 ## [1.10.1] - 2026-11-25
 
 ### Fixed

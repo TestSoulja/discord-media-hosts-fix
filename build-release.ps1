@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
   build-release.ps1
 
@@ -9,8 +9,9 @@
     dist/SHA256SUMS
     dist/release-notes.md   (the CHANGELOG section for this version)
 
-  The build is reproducible on purpose: shipped files are written with CRLF and
-  no BOM, zip timestamps are fixed, and the file list is explicit. The script
+  The build is reproducible on purpose: shipped files are written with CRLF,
+  the .ps1 keeps its UTF-8 BOM (the .bat files stay ASCII), zip timestamps are
+  fixed, and the file list is explicit. The script
   also refuses to build when the tag does not match $AppVersion, when the
   PowerShell syntax is broken, or when README/CHANGELOG still name another
   version - so a release cannot ship stale files.
@@ -107,6 +108,7 @@ Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
 $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+$utf8Bom   = [System.Text.UTF8Encoding]::new($true)
 # Fixed timestamp: a rebuild from the same commit produces the same bytes.
 $fixedTime = [DateTimeOffset]::new(1980, 1, 1, 0, 0, 0, [TimeSpan]::Zero)
 $sizes = @{}
@@ -129,7 +131,17 @@ try {
             # so a Linux checkout can never ship LF-only .bat/.ps1.
             $text = [IO.File]::ReadAllText($path)
             $text = $text -replace "`r?`n", "`r`n"
-            $bytes = $utf8NoBom.GetBytes($text)
+            # The .ps1 ships as UTF-8 with BOM, like the working-tree file; the
+            # .bat entry points stay plain ASCII. GetBytes() never includes the
+            # preamble, so it is prepended explicitly.
+            if ($name -like '*.ps1') {
+                $body = $utf8Bom.GetBytes($text)
+                $preamble = $utf8Bom.GetPreamble()
+                $bytes = New-Object byte[] ($preamble.Length + $body.Length)
+                [Array]::Copy($preamble, 0, $bytes, 0, $preamble.Length)
+                [Array]::Copy($body, 0, $bytes, $preamble.Length, $body.Length)
+            }
+            else { $bytes = $utf8NoBom.GetBytes($text) }
 
             $entry = $archive.CreateEntry($name, [System.IO.Compression.CompressionLevel]::Optimal)
             $entry.LastWriteTime = $fixedTime

@@ -65,8 +65,22 @@ function Invoke-CurlRaw {
     }
 
     if ($ips.Count -eq 0) {
-        if ('__THROUGH__' -eq '000') { $global:LASTEXITCODE = 28 }
-        return @('__THROUGH__')
+        $code = '__THROUGH__'
+        # The post-write check asks for a missing attachment, because the CDN
+        # answers 403 on the bare root even when it serves the name. A node that
+        # refuses the name answers 403/421 on that path too, so __PATHCODE__
+        # defaults to the same value as __THROUGH__.
+        if ($all -match '/attachments/0/0/probe\.png' -and '__PATHCODE__' -ne '') { $code = '__PATHCODE__' }
+        if ($code -eq '000') { $global:LASTEXITCODE = 28 }
+        return @($code)
+    }
+
+    # The per-address probe asks curl for four fields. Answer in that shape so
+    # the real parser is exercised, not a test-only branch.
+    if ($all -match 'time_appconnect') {
+        if ($alive -contains $ips[0]) { $global:LASTEXITCODE = 0; return @('200 0.010 0.040 0.120') }
+        $global:LASTEXITCODE = 28
+        return @('000 4.000 0.000 0.000')
     }
 
     if ($alive -contains $ips[0]) { $global:LASTEXITCODE = 0; return @('200') }
@@ -95,10 +109,15 @@ function New-Variant {
         [switch]$RealProbes,
         [string[]]$AliveIps = @(),
         [string]$ThroughCode = '200',
+        [string]$PathCode = '',
         [string[]]$DnsIps = @(),
         [string]$ArgvLog = '',
         [string[]]$DropIps = @(),
-        [switch]$GlueLines
+        [switch]$GlueLines,
+        [string[]]$ZapretProcesses = @(),
+        [switch]$WinwsAfterStart,
+        [switch]$RealHostProbe,
+        [string]$StartMarker = ''
     )
 
     $code = $src
@@ -138,7 +157,7 @@ function New-Variant {
         }
     }
     if ($FastWinwsWait) {
-        $code = $code.Replace('$winwsStartWaitSec = 30', '$winwsStartWaitSec = 1')
+        $code = $code.Replace('$bypassStartWaitSec = 30', '$bypassStartWaitSec = 1')
     }
 
     $stubs = @"
@@ -155,8 +174,29 @@ function Get-TlsIssuer { param([string]`$HostName = 'discord.com', [int]`$Port =
 function Get-TlsInterceptor { param([string[]]`$HostNames = @('discord.com','example.com')) return `$null }
 function Invoke-CurlRaw { param([string[]]`$CurlArgs) `$global:LASTEXITCODE = 0; return @('200') }
 function Test-CurlParallel { return `$true }
-function Get-DnsAddresses { param([string[]]`$Names = @('media.discordapp.net'), [int]`$Max = 12) return @() }
+function Get-DnsAddresses { param([string[]]`$Names = @('media.discordapp.net'), [int]`$Max = 12, [switch]`$DnsOnly) return @() }
+function Get-DnsDiagnosis { param([string]`$Name = 'media.discordapp.net', [string[]]`$Pinned = @()) return [pscustomobject]@{ Name = `$Name; System = @('162.159.141.232'); Doh = @('162.159.141.232'); Verdict = 'match' } }
+function Get-Ipv6Diagnosis { param([string[]]`$Names = @('media.discordapp.net'), [int]`$Max = 6) return [pscustomobject]@{ Present = `$false; Answers = `$false; Addresses = @() } }
+function Get-SystemProxy { return '' }
+function Get-ZapretRunningProcess { return @() }
 "@
+    if (-not $RealHostProbe) {
+        # Existing tests describe a host as ok/dead through Test-MediaEndpoint.
+        # The real per-address probe is exercised by the probe tests below, which
+        # pass -RealHostProbe and a fake DNS answer.
+        $stubs += @"
+
+function Get-HostProbe {
+    param([string]`$Name = 'media.discordapp.net', [int]`$ConnectTimeoutSec = 3, [int]`$MaxTimeSec = 4)
+    `$verdict = Test-MediaEndpoint -HostName `$Name -TimeoutSec `$MaxTimeSec
+    if (`$verdict -eq 'ok') {
+        return [pscustomobject]@{ Name = `$Name; Addresses = @(); Rows = @(); Answered = @(); Failed = @(); Total = 0; State = 'working' }
+    }
+    `$row = [pscustomobject]@{ Ip = '162.159.141.232'; Ok = `$false; Http = ''; Time = 4.0; Exit = 28; Reason = 'timeout' }
+    return [pscustomobject]@{ Name = `$Name; Addresses = @('162.159.141.232'); Rows = @(`$row); Answered = @(); Failed = @(`$row); Total = 1; State = 'dead' }
+}
+"@
+    }
     if ($AliveStub) {
         $stubs += @"
 function Get-AliveAddresses { param([string[]]`$Candidates, [string]`$HostName = 'media.discordapp.net', [int]`$Limit = 10, [int]`$TimeoutSec = 6, [int]`$Wanted = 4) return @('162.159.141.232','162.159.141.233','162.159.141.234','162.159.141.235') }
@@ -197,14 +237,20 @@ function Get-HostsText { param([string]$Path)
         $aliveList = (@($AliveIps | ForEach-Object { "'$_'" }) -join ',')
         $dropList = (@($DropIps | ForEach-Object { "'$_'" }) -join ',')
         $glue = if ($GlueLines) { 'yes' } else { 'no' }
-        $stubs += "`r`n" + $fakeCurl.Replace('__ALIVE__', $aliveList).Replace('__THROUGH__', $ThroughCode).Replace('__ARGVLOG__', $ArgvLog).Replace('__DROP__', $dropList).Replace('__GLUE__', $glue)
+        $stubs += "`r`n" + $fakeCurl.Replace('__ALIVE__', $aliveList).Replace('__THROUGH__', $ThroughCode).Replace('__PATHCODE__', $PathCode).Replace('__ARGVLOG__', $ArgvLog).Replace('__DROP__', $dropList).Replace('__GLUE__', $glue)
     }
     if ($NoParallel) {
         $stubs += "`r`n" + 'function Test-CurlParallel { return $false }'
     }
     if ($DnsIps.Count -gt 0) {
         $dnsList = (@($DnsIps | ForEach-Object { "'$_'" }) -join ',')
-        $stubs += "`r`n" + ('function Get-DnsAddresses {{ param([string[]]$Names = @(), [int]$Max = 12) return @({0}) }}' -f $dnsList)
+        $stubs += "`r`n" + ('function Get-DnsAddresses {{ param([string[]]$Names = @(), [int]$Max = 12, [switch]$DnsOnly) return @({0}) }}' -f $dnsList)
+    }
+    if ($ZapretProcesses.Count -gt 0) {
+        $procList = @($ZapretProcesses | ForEach-Object {
+            "[pscustomobject]@{ Id = 4242; ProcessName = '$_' }"
+        }) -join ','
+        $stubs += "`r`n" + ('function Get-ZapretRunningProcess {{ return @({0}) }}' -f $procList)
     }
     if ($NoWinws) {
         # A zapret folder that passes the folder check but whose binary never
@@ -213,6 +259,18 @@ function Get-HostsText { param([string]$Path)
 function Test-Winws { return `$false }
 function Start-Process { param([string]`$FilePath, [string]`$WorkingDirectory, `$ArgumentList, [switch]`$Verb) }
 "@
+    }
+    if ($WinwsAfterStart) {
+        # The bypass is "running" exactly when the bundle's own general.bat has
+        # written its marker: proves the .bat is what starts, without the script
+        # knowing which exe is inside.
+        $stubs += @"
+
+function Test-Winws {
+    if (Test-Path -LiteralPath '__MARKER__') { return `$true }
+    return `$false
+}
+"@.Replace('__MARKER__', $StartMarker)
     }
 
     # A stub defined next to the preconditions is too late for the undo branch:
@@ -224,10 +282,14 @@ function Start-Process { param([string]`$FilePath, [string]`$WorkingDirectory, `
         'Test-ControlHost', 'Stop-Winws', 'Get-VpnDefaultRoute', 'Get-VpnAdapters',
         'Get-AliveAddresses', 'Get-BlockDiagnosis',
         'Get-PortVerdict', 'Get-TlsIssuer', 'Get-TlsInterceptor',
-        'Invoke-CurlRaw', 'Test-CurlParallel', 'Get-DnsAddresses'
+        'Invoke-CurlRaw', 'Test-CurlParallel', 'Get-DnsAddresses',
+        'Get-DnsDiagnosis', 'Get-Ipv6Diagnosis', 'Get-SystemProxy',
+        'Get-ZapretRunningProcess', 'Get-HostProbe'
     )
     if ($RevertHosts) { $stubTargets += 'Get-HostsText' }
     if ($NoWinws) { $stubTargets += 'Test-Winws' }
+    if ($WinwsAfterStart) { $stubTargets += 'Test-Winws' }
+    if ($RealHostProbe) { $stubTargets = @($stubTargets | Where-Object { $_ -ne 'Get-HostProbe' }) }
     if ($RealProbes) { $stubTargets = @($stubTargets | Where-Object { $_ -ne 'Test-MediaEndpoint' }) }
     if ($FakeProbes) { $stubTargets = @($stubTargets | Where-Object { $_ -ne 'Get-AliveAddresses' }) }
     foreach ($fn in $stubTargets) {
@@ -271,6 +333,22 @@ function New-HostsFile {
     param([string]$Path, [string]$Text, [switch]$Bom)
     $enc = [System.Text.UTF8Encoding]::new([bool]$Bom)
     [IO.File]::WriteAllText($Path, $Text, $enc)
+}
+
+function New-FakeZapret {
+    param([string]$Name, [string[]]$ExePaths = @('bin\winws2.exe'))
+    $dir = Join-Path $testRoot $Name
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    Set-Content -LiteralPath (Join-Path $dir 'general.bat') -Value '@echo off' -Encoding ASCII
+    foreach ($rel in $ExePaths) {
+        $file = Join-Path $dir $rel
+        $parent = Split-Path -Parent $file
+        if ($parent -and -not (Test-Path -LiteralPath $parent)) {
+            New-Item -ItemType Directory -Path $parent -Force | Out-Null
+        }
+        Set-Content -LiteralPath $file -Value '' -Encoding ASCII
+    }
+    return $dir
 }
 
 function File-Hash {
@@ -331,6 +409,20 @@ Check 'static: the VPN menu exists' ($src.Contains('Classic - stop here') -and $
 Check 'static: curl is invoked in exactly one place' `
     (([regex]::Matches($src, '& \$curlPath')).Count -eq 1)
 Check 'static: the parallel batch needs curl 7.66' ($src.Contains('$minor -ge 66'))
+
+# One name table for both zapret generations: exe lookup, process detection and
+# the service check must not grow their own literals again.
+Check 'static: the binary name table knows zapret 2.0.0 and the old build' `
+    ($src.Contains("ExeNames     = @('bin\winws2.exe', 'winws2.exe', 'bin\winws.exe', 'winws.exe')") -and
+     $src.Contains("ProcessNames = @('winws2', 'winws')")) `
+    'the Get-ZapretBinaryInfo table is missing'
+Check 'static: process lookups use the name table, not a literal winws' `
+    (-not ($src -match "Get-Process -Name\s+'winws")) `
+    'a direct Get-Process -Name ''winws'' literal is back'
+Check 'static: -NoRestart aliases the client switch, not the zapret launch' `
+    ($src.Contains('if ($NoRestartDiscord) { $NoRestart = $true }') -and
+     -not $src.Contains('if ($NoLaunch -or $NoRestartDiscord)')) `
+    'the switch normalization is mixed up'
 
 # The VPN question appears only when the entry point sets this variable. The
 # menu text is asserted above; this asserts the .bat still turns the menu on,
@@ -413,6 +505,25 @@ $r = Invoke-Script $srcPath @('-NoRestart', '-RestartDiscord', '-HostsFile', $ho
 Check 'flags: -NoRestart + -RestartDiscord rejected' ($r.Exit -eq 1 -and (Has $r 'not both')) ("exit=$($r.Exit)")
 Check 'flags: rejected run changes nothing' ((File-Hash $hosts) -eq $before)
 
+# ---------- zapret and Discord switches are separate ----------
+$noLaunch = New-Variant -Name 'no-launch' -AliveStub -Runner "@('Discord')"
+$noLaunchDir = New-FakeZapret -Name 'no-launch-zapret' -ExePaths @('bin\winws2.exe')
+New-HostsFile $hosts $plainHosts
+$r = Invoke-Script $noLaunch @('-ZapretDir', $noLaunchDir, '-HostsFile', $hosts, '-IgnoreVpn', '-NoLaunch')
+Check 'switch: -NoLaunch never starts zapret' `
+    ($r.Exit -eq 0 -and (Has $r 'launch is disabled by -NoLaunch') -and
+     -not (Has $r 'Starting the bypass:') -and -not (Has $r 'Trying config')) `
+    ("exit=$($r.Exit)")
+Check 'switch: -NoLaunch does not disable the Discord restart' `
+    ((Has $r 'Restarting so the new addresses are picked up: Discord') -and (Has $r '[test] stop Discord')) `
+    ("exit=$($r.Exit)")
+
+$noRestartDiscord = New-Variant -Name 'no-restart-discord' -SystemFile -Media 'ok' -Runner "@('Discord')"
+$r = Invoke-Script $noRestartDiscord @('-NoZapret', '-HostsFile', $hosts, '-IgnoreVpn', '-NoRestartDiscord')
+Check 'switch: -NoRestartDiscord leaves the client alone' `
+    ($r.Exit -eq 0 -and (Has $r '-NoRestart was passed') -and -not (Has $r '[test] stop Discord')) `
+    ("exit=$($r.Exit)")
+
 # ---------- pins fine branch ----------
 $pinsOk = New-Variant -Name 'pins-ok' -SystemFile -Media 'ok' -Runner "@('Discord')"
 New-HostsFile $hosts $plainHosts
@@ -448,8 +559,8 @@ $r = Invoke-Script $write @('-NoZapret', '-HostsFile', $hosts, '-IgnoreVpn')
 Check 'write: reports the update and no dead pins' ($r.Exit -eq 0 -and (Has $r 'Address list updated') -and (Has $r 'no dead address was pinned') -eq $false) ("exit=$($r.Exit)")
 Check 'write: says nothing stays running afterwards' (Has $r 'Nothing stays running in the background')
 Check 'write: one marked block' ((Count-Lines $hosts '\# >>> discord-media-pin') -eq 1 -and (Count-Lines $hosts '\# <<< discord-media-pin') -eq 1)
-Check 'write: 12 address lines (4 IPs x 3 hosts)' ((Count-Lines $hosts '^\d{1,3}(\.\d{1,3}){3} (media|images-ext)') -eq 12)
-foreach ($name in @('media.discordapp.net', 'images-ext-1.discordapp.net', 'images-ext-2.discordapp.net')) {
+Check 'write: 16 address lines (4 IPs x 4 hosts)' ((Count-Lines $hosts '^\d{1,3}(\.\d{1,3}){3} (media|images-ext|cdn)') -eq 16)
+foreach ($name in @('media.discordapp.net', 'images-ext-1.discordapp.net', 'images-ext-2.discordapp.net', 'cdn.discordapp.com')) {
     Check ("write: {0} pinned 4 times" -f $name) ((Count-Lines $hosts ([regex]::Escape($name))) -eq 4)
 }
 Check 'write: keeps the existing hosts lines' ((Count-Lines $hosts '127\.0\.0\.1 localhost') -eq 1 -and (Count-Lines $hosts '::1 localhost') -eq 1)
@@ -563,7 +674,7 @@ try {
 
     $vpnWrite = New-Variant -Name 'vpn-write' -Media 'dead' -AliveStub -Runner '@()' -VpnStub
     $r = Invoke-Script $vpnWrite -Arguments @('-NoZapret', '-HostsFile', $hosts) -Feed -InputText '2'
-    Check 'vpn menu: 2 continues with the VPN on' ($r.Exit -eq 0 -and (Has $r 'Continuing with the VPN on') -and (Count-Lines $hosts '^162\.159\.') -eq 12) ("exit=$($r.Exit)")
+    Check 'vpn menu: 2 continues with the VPN on' ($r.Exit -eq 0 -and (Has $r 'Continuing with the VPN on') -and (Count-Lines $hosts '^162\.159\.') -eq 16) ("exit=$($r.Exit)")
 
     $r = Invoke-Script $vpnWrite -Arguments @('-NoZapret', '-HostsFile', $hosts) -Feed -InputText "x`r`n2"
     Check 'vpn menu: a wrong answer asks again' ($r.Exit -eq 0 -and (Has $r 'Type 1 or 2') -and (Has $r 'Continuing with the VPN on')) ("exit=$($r.Exit)")
@@ -689,6 +800,17 @@ $r = Invoke-Script $served @('-NoZapret', '-HostsFile', $hosts, '-IgnoreVpn', '-
 Check 'verify: a served name still ends in the success line' `
     ($r.Exit -eq 0 -and (Has $r 'Address list updated')) ("exit=$($r.Exit)")
 
+# The live CDN answers 403 on the bare root even when the node serves the name;
+# a missing attachment gets Discord's own 404. A 403 on / alone must not be read
+# as "this node refuses the host".
+$rootForbidden = New-Variant -Name 'verify-root-403' -SystemFile -FakeProbes -RealProbes `
+    -AliveIps @('162.159.137.232') -ThroughCode '403' -PathCode '404'
+New-HostsFile $hosts $plainHosts
+$r = Invoke-Script $rootForbidden @('-NoZapret', '-HostsFile', $hosts, '-IgnoreVpn', '-Force')
+Check 'verify: root 403 with a served attachment path is still a success' `
+    ($r.Exit -eq 0 -and (Has $r 'Address list updated') -and -not (Has $r 'refused this host')) `
+    ("exit=$($r.Exit)")
+
 # Without curl nothing can be checked through the names: the run says the list is
 # unverified (-Force) instead of calling every name dead.
 $noCurlWrite = New-Variant -Name 'verify-no-curl' -SystemFile -Media 'dead' -AliveEmpty -Runner '@()' -NoCurl
@@ -767,6 +889,10 @@ $before = File-Hash $hosts
 $r = Invoke-Script $diagIp @('-NoZapret', '-HostsFile', $hosts, '-IgnoreVpn')
 Check 'diagnostics: a dropped network says the addresses themselves are cut' ($r.Exit -eq 2 -and (Has $r 'None of them accepted a connection') -and (Has $r 'TCP 443 does not connect to')) ("exit=$($r.Exit)")
 Check 'diagnostics: a dropped network still leaves hosts alone' ((File-Hash $hosts) -eq $before)
+Check 'summary: a failed run ends with one concrete next step, not a config lottery' `
+    ((Has $r '--- summary ---') -and (Has $r 'Next step:') -and
+     (Has $r 'split tunneling') -and (Has $r 'do not sweep configs at random')) `
+    (($r.Lines | Where-Object { $_ -match 'Next step:' }) -join '; ')
 
 $portStub = @'
 function Get-PortVerdict { param([string[]]$Addresses, [string]$HostName = 'media.discordapp.net', [int]$TimeoutSec = 5) return @{ Kind = 'port'; Port = 2053; Ip = '162.159.141.232'; Detail = 'ok' } }
@@ -809,7 +935,7 @@ $r = Invoke-Script $noCurl @('-NoZapret', '-HostsFile', $hosts, '-IgnoreVpn')
 Check 'no curl: exit 2, nothing pinned, says why' ($r.Exit -eq 2 -and (Has $r 'curl.exe was not found') -and (Has $r 'nothing is pinned without a check') -and (File-Hash $hosts) -eq $before) ("exit=$($r.Exit)")
 
 $r = Invoke-Script $noCurl @('-NoZapret', '-HostsFile', $hosts, '-IgnoreVpn', '-Force')
-Check 'no curl + -Force: pins the known-good list and admits it is unchecked' ($r.Exit -eq 0 -and (Has $r '-Force was passed') -and (Count-Lines $hosts '^162\.159\.') -eq 12) ("exit=$($r.Exit)")
+Check 'no curl + -Force: pins the known-good list and admits it is unchecked' ($r.Exit -eq 0 -and (Has $r '-Force was passed') -and (Count-Lines $hosts '^162\.159\.') -eq 16) ("exit=$($r.Exit)")
 
 # ---------- hosts write that does not stick ----------
 $revert = New-Variant -Name 'revert' -Media 'dead' -AliveStub -Runner '@()' -RevertHosts
@@ -826,6 +952,298 @@ Set-Content -LiteralPath (Join-Path $fakeZapret 'service.bat') -Value '@echo off
 $nowinws = New-Variant -Name 'nowinws' -Media 'dead' -AliveEmpty -Runner '@()' -FastWinwsWait -NoWinws
 $r = Invoke-Script $nowinws @('-ZapretDir', $fakeZapret, '-HostsFile', $hosts, '-IgnoreVpn', '-NoRestart')
 Check 'zapret: a vanished winws.exe is named as an antivirus problem' ($r.Exit -eq 2 -and (Has $r 'did not appear within 1 s') -and (Has $r 'The file itself is gone')) ("exit=$($r.Exit)")
+
+# ---------- zapret 2.0.0 layouts and an unknown binary ----------
+$layoutVariant = New-Variant -Name 'layout-detect' -AliveStub -Runner '@()'
+$layouts = @(
+    @{ Name = 'layout-winws2'; Exe = @('bin\winws2.exe'); Label = 'bin\winws2.exe (zapret 2.0.0)' },
+    @{ Name = 'layout-winws'; Exe = @('bin\winws.exe'); Label = 'bin\winws.exe (older build)' },
+    @{ Name = 'layout-both'; Exe = @('bin\winws2.exe', 'bin\winws.exe'); Label = 'both binaries' }
+)
+foreach ($layout in $layouts) {
+    $dir = New-FakeZapret -Name $layout.Name -ExePaths $layout.Exe
+    New-HostsFile $hosts $plainHosts
+    $r = Invoke-Script $layoutVariant @('-ZapretDir', $dir, '-HostsFile', $hosts, '-IgnoreVpn', '-DryRun', '-NoRestart')
+    Check ("layout: {0} is accepted as zapret" -f $layout.Label) `
+        ($r.Exit -eq 0 -and (Has $r 'zapret folder:') -and (Has $r 'Config: general.bat') -and
+         -not (Has $r 'This looks like a zapret folder')) `
+        ("exit=$($r.Exit)")
+}
+
+$dryRunWinws2 = New-Variant -Name 'dry-run-winws2' -SystemFile -Media 'ok' -AliveStub -Runner '@()' -ZapretProcesses @('winws2')
+$dryRunDir = New-FakeZapret -Name 'layout-winws2' -ExePaths @('bin\winws2.exe')
+New-HostsFile $hosts $plainHosts
+$r = Invoke-Script $dryRunWinws2 @('-ZapretDir', $dryRunDir, '-HostsFile', $hosts, '-IgnoreVpn', '-DryRun', '-NoRestart')
+Check 'layout: dry run sees a running winws2 as zapret already running' `
+    ($r.Exit -eq 0 -and (Has $r 'zapret is already running (winws2)')) `
+    ("exit=$($r.Exit)")
+
+$unknownDir = New-FakeZapret -Name 'layout-unknown' -ExePaths @('bin\winws3.exe')
+New-HostsFile $hosts $plainHosts
+$before = File-Hash $hosts
+$r = Invoke-Script $layoutVariant @('-ZapretDir', $unknownDir, '-HostsFile', $hosts, '-IgnoreVpn', '-DryRun', '-NoRestart')
+Check 'layout: an unknown exe in a zapret-like folder is named, not called "not zapret"' `
+    ($r.Exit -eq 0 -and (Has $r 'This looks like a zapret folder') -and
+     (Has $r 'Executable found: bin\winws3.exe') -and (Has $r 'hosts-only mode') -and
+     -not (Has $r 'No zapret folder next to this file')) `
+    ("exit=$($r.Exit)")
+Check 'layout: the unknown-exe run still leaves the real hosts alone' ((File-Hash $hosts) -eq $before)
+
+$noExeDir = New-FakeZapret -Name 'layout-no-exe' -ExePaths @()
+New-HostsFile $hosts $plainHosts
+$r = Invoke-Script $layoutVariant @('-ZapretDir', $noExeDir, '-HostsFile', $hosts, '-IgnoreVpn', '-DryRun', '-NoRestart')
+Check 'layout: a zapret-like folder with no exe says so and continues' `
+    ($r.Exit -eq 0 -and (Has $r 'This looks like a zapret folder') -and
+     (Has $r 'No .exe was found in bin\ or in the folder root.') -and (Has $r 'hosts-only mode')) `
+    ("exit=$($r.Exit)")
+
+$serviceStub = @'
+function Get-CimInstance { [CmdletBinding()] param([string]$ClassName) return [pscustomobject]@{ ProcessId = 4242; Name = 'zapret' } }
+'@
+$serviceWinws2 = New-Variant -Name 'service-winws2' -Media 'dead' -AliveEmpty -Runner '@()' `
+    -ZapretProcesses @('winws2') -ExtraStubs $serviceStub
+$serviceDir = New-FakeZapret -Name 'service-zapret' -ExePaths @('bin\winws2.exe')
+New-HostsFile $hosts $plainHosts
+$r = Invoke-Script $serviceWinws2 @('-ZapretDir', $serviceDir, '-HostsFile', $hosts, '-IgnoreVpn', '-NoRestart')
+Check 'service: winws2 is recognised as a service and is not restarted' `
+    ($r.Exit -eq 2 -and (Has $r 'zapret (winws2) is installed as a Windows service') -and
+     -not (Has $r 'Starting the bypass:') -and -not (Has $r 'Trying config')) `
+    ("exit=$($r.Exit)")
+
+# ---------- launch contract: the bundle's own general.bat ----------
+# The exe is only used to recognise the folder and to say what is running; the
+# thing that starts is the bundle's general.bat, whatever the exe inside is.
+$launchDir = Join-Path $testRoot 'bundle-launch'
+New-Item -ItemType Directory -Path (Join-Path $launchDir 'bin') -Force | Out-Null
+Set-Content -LiteralPath (Join-Path $launchDir 'general.bat') `
+    -Value @('@echo off', 'echo started> "%~dp0started.txt"') -Encoding ASCII
+Set-Content -LiteralPath (Join-Path $launchDir 'bin\winws2.exe') -Value '' -Encoding ASCII
+$launchMarker = Join-Path $launchDir 'started.txt'
+Remove-Item -LiteralPath $launchMarker -ErrorAction SilentlyContinue
+$launchVariant = New-Variant -Name 'launch-general' -Media 'ok' -AliveStub -Runner '@()' `
+    -WinwsAfterStart -StartMarker $launchMarker
+New-HostsFile $hosts $plainHosts
+$r = Invoke-Script $launchVariant @('-ZapretDir', $launchDir, '-HostsFile', $hosts, '-IgnoreVpn', '-NoRestart')
+Check 'launch: the bundle general.bat is what starts, not the exe' `
+    ((Test-Path -LiteralPath $launchMarker) -and
+     (Has $r 'Starting the bypass: general.bat') -and
+     -not (Has $r 'Starting the bypass: winws2.exe')) `
+    ("exit=$($r.Exit) marker=$(Test-Path -LiteralPath $launchMarker)")
+
+# ---------- DNS vs DoH and IPv6: reported, never "fixed" ----------
+$dnsMismatchStub = @'
+function Get-DnsDiagnosis { param([string]$Name = 'media.discordapp.net', [string[]]$Pinned = @()) return [pscustomobject]@{ Name = $Name; System = @('10.9.9.9'); Doh = @('162.159.141.232'); Verdict = 'mismatch' } }
+'@
+$dnsMismatch = New-Variant -Name 'diag-dns-mismatch' -SystemFile -Media 'ok' -Runner '@()' -ExtraStubs $dnsMismatchStub
+New-HostsFile $hosts $plainHosts
+$r = Invoke-Script $dnsMismatch @('-NoZapret', '-HostsFile', $hosts, '-IgnoreVpn', '-NoRestart')
+Check 'diagnostics: a DNS mismatch is named, not silently accepted' `
+    ($r.Exit -eq 0 -and (Has $r 'DNS:    system answers 10.9.9.9') -and
+     (Has $r 'DNS answers not what the world sees') -and (Has $r 'DNS answers differ from DoH')) `
+    ("exit=$($r.Exit)")
+
+$dnsMatch = New-Variant -Name 'diag-dns-match' -SystemFile -Media 'ok' -Runner '@()'
+New-HostsFile $hosts $plainHosts
+$r = Invoke-Script $dnsMatch @('-NoZapret', '-HostsFile', $hosts, '-IgnoreVpn', '-NoRestart')
+Check 'diagnostics: agreeing system and DoH answers are stated as agreement' `
+    ($r.Exit -eq 0 -and (Has $r 'system and DoH agree') -and
+     -not (Has $r 'DNS answers not what the world sees')) `
+    ("exit=$($r.Exit)")
+
+$ipv6BrokenStub = @'
+function Get-Ipv6Diagnosis { param([string[]]$Names = @('media.discordapp.net'), [int]$Max = 6) return [pscustomobject]@{ Present = $true; Answers = $false; Addresses = @('2606:4700::1') } }
+'@
+$ipv6Broken = New-Variant -Name 'diag-ipv6-broken' -SystemFile -Media 'ok' -Runner '@()' -ExtraStubs $ipv6BrokenStub
+New-HostsFile $hosts $plainHosts
+$beforeV6 = File-Hash $hosts
+$r = Invoke-Script $ipv6Broken @('-NoZapret', '-HostsFile', $hosts, '-IgnoreVpn', '-NoRestart')
+Check 'diagnostics: IPv6 that exists but does not answer is called out' `
+    ($r.Exit -eq 0 -and (Has $r 'IPv6:   AAAA present') -and
+     (Has $r 'Discord may try IPv6 first') -and (Has $r 'IPv6 is present but does not answer')) `
+    ("exit=$($r.Exit)")
+Check 'diagnostics: the IPv6 finding does not change hosts' ((File-Hash $hosts) -eq $beforeV6)
+
+$ipv6None = New-Variant -Name 'diag-ipv6-none' -SystemFile -Media 'ok' -Runner '@()'
+New-HostsFile $hosts $plainHosts
+$r = Invoke-Script $ipv6None @('-NoZapret', '-HostsFile', $hosts, '-IgnoreVpn', '-NoRestart')
+Check 'diagnostics: no AAAA record is reported as a non-factor' `
+    ($r.Exit -eq 0 -and (Has $r 'IPv6:   no AAAA record') -and
+     -not (Has $r 'Discord may try IPv6 first')) `
+    ("exit=$($r.Exit)")
+
+# ---------- cdn.discordapp.com: one decision per host ----------
+$cdnBrokenStub = @'
+function Test-MediaEndpoint {
+    param([string]$ResolveTo = '', [string]$HostName = 'media.discordapp.net', [int]$TimeoutSec = 8)
+    if ($HostName -eq 'cdn.discordapp.com') {
+        if (-not $ResolveTo) { return 'dead' }
+        return 'ok'
+    }
+    return 'ok'
+}
+'@
+$cdnFix = New-Variant -Name 'cdn-fix' -SystemFile -AliveStub -Runner '@()' -ExtraStubs $cdnBrokenStub
+New-HostsFile $hosts $plainHosts
+$r = Invoke-Script $cdnFix @('-NoZapret', '-HostsFile', $hosts, '-IgnoreVpn', '-NoRestart')
+Check 'cdn: a broken cdn is pinned when an alternative address answers' `
+    ($r.Exit -eq 0 -and (Has $r 'cdn.discordapp.com: no answer without a pin - pinning 4 address(es)') -and
+     (Count-Lines $hosts 'cdn\.discordapp\.com') -eq 4) `
+    ("exit=$($r.Exit)")
+Check 'cdn: the hosts that already work are not pinned' `
+    ((Count-Lines $hosts 'media\.discordapp\.net') -eq 0 -and
+     (Count-Lines $hosts 'images-ext-1\.discordapp\.net') -eq 0 -and
+     (Count-Lines $hosts 'images-ext-2\.discordapp\.net') -eq 0)
+
+# Fixing one host must not unpin another that works through its current pin.
+$pinnedMedia = "# >>> discord-media-pin (auto) >>>`r`n10.0.0.1 media.discordapp.net`r`n# <<< discord-media-pin (auto) <<<`r`n127.0.0.1 localhost`r`n"
+New-HostsFile $hosts $pinnedMedia
+$r = Invoke-Script $cdnFix @('-NoZapret', '-HostsFile', $hosts, '-IgnoreVpn', '-NoRestart')
+Check 'cdn: a working host keeps its existing pin while cdn is fixed' `
+    ($r.Exit -eq 0 -and (Count-Lines $hosts '^10\.0\.0\.1 media\.discordapp\.net') -eq 1 -and
+     (Count-Lines $hosts 'cdn\.discordapp\.com') -eq 4) `
+    ("exit=$($r.Exit)")
+
+$cdnWorks = New-Variant -Name 'cdn-works' -SystemFile -AliveStub -Runner '@()' `
+    -ExtraStubs "function Test-MediaEndpoint { param([string]`$ResolveTo = '', [string]`$HostName = 'media.discordapp.net', [int]`$TimeoutSec = 8) return 'ok' }"
+New-HostsFile $hosts $plainHosts
+$before = File-Hash $hosts
+$r = Invoke-Script $cdnWorks @('-NoZapret', '-HostsFile', $hosts, '-IgnoreVpn', '-NoRestart')
+Check 'cdn: a working cdn is not pinned' `
+    ($r.Exit -eq 0 -and (Has $r 'cdn.discordapp.com: answers normally - not pinned') -and
+     (Has $r 'hosts left as is') -and (File-Hash $hosts) -eq $before) `
+    ("exit=$($r.Exit)")
+Check 'cdn: a working cdn writes no pin block' ((Count-Lines $hosts 'discord-media-pin') -eq 0)
+
+$cdnDeadStub = @'
+function Test-MediaEndpoint {
+    param([string]$ResolveTo = '', [string]$HostName = 'media.discordapp.net', [int]$TimeoutSec = 8)
+    if ($HostName -eq 'cdn.discordapp.com') { return 'dead' }
+    return 'ok'
+}
+'@
+$cdnDead = New-Variant -Name 'cdn-dead' -SystemFile -AliveEmpty -Runner '@()' -ExtraStubs $cdnDeadStub
+New-HostsFile $hosts $plainHosts
+$before = File-Hash $hosts
+$r = Invoke-Script $cdnDead @('-NoZapret', '-HostsFile', $hosts, '-IgnoreVpn', '-NoRestart')
+Check 'cdn: a cdn with no answering address is not pinned and is named' `
+    ($r.Exit -eq 2 -and
+     (Has $r 'cdn.discordapp.com: no answer normally and no alternative address answered - not pinned') -and
+     (Has $r 'hosts was left unchanged') -and (File-Hash $hosts) -eq $before) `
+    ("exit=$($r.Exit)")
+
+# ---------- per-address evidence: the verdict must not depend on DNS order ----------
+# Five A addresses, two answer. The result is "partial": pin exactly the two,
+# name the three that did not answer.
+$fiveDns = @('162.159.128.232', '162.159.129.232', '162.159.130.232', '162.159.131.232', '162.159.132.232')
+$twoAlive = @('162.159.129.232', '162.159.131.232')
+$probeStub = New-Variant -Name 'probe-partial' -SystemFile -RealHostProbe -FakeProbes `
+    -DnsIps $fiveDns -AliveIps $twoAlive -Runner '@()'
+New-HostsFile $hosts $plainHosts
+$r = Invoke-Script $probeStub @('-NoZapret', '-HostsFile', $hosts, '-IgnoreVpn', '-NoRestart')
+Check 'probe: 5 addresses, 2 answering -> pins exactly those 2' `
+    ($r.Exit -eq 0 -and
+     (Has $r 'cdn.discordapp.com: 2 of 5 answered') -and
+     (Has $r 'cdn.discordapp.com: pinning 2 answered address(es); not answering: 162.159.128.232, 162.159.130.232, 162.159.132.232') -and
+     (Count-Lines $hosts '^162\.159\.129\.232 cdn\.discordapp\.com') -eq 1 -and
+     (Count-Lines $hosts '^162\.159\.131\.232 cdn\.discordapp\.com') -eq 1) `
+    ("exit=$($r.Exit)")
+Check 'probe: the addresses that did not answer are not pinned' `
+    ((Count-Lines $hosts 'cdn\.discordapp\.com') -eq 2)
+$firstHash = File-Hash $hosts
+
+# Five of five answer: nothing is pinned and the hosts file is left alone.
+$probeAll = New-Variant -Name 'probe-all' -SystemFile -RealHostProbe -FakeProbes `
+    -DnsIps $fiveDns -AliveIps $fiveDns -Runner '@()'
+New-HostsFile $hosts $plainHosts
+$before = File-Hash $hosts
+$r = Invoke-Script $probeAll @('-NoZapret', '-HostsFile', $hosts, '-IgnoreVpn', '-NoRestart')
+Check 'probe: 5 of 5 answering -> not pinned' `
+    ($r.Exit -eq 0 -and
+     (Has $r 'cdn.discordapp.com: all 5 answered - not pinned') -and
+     (Count-Lines $hosts 'cdn\.discordapp\.com') -eq 0 -and
+     (File-Hash $hosts) -eq $before) `
+    ("exit=$($r.Exit)")
+
+# None answers: no pin and a concrete next step instead of a blind config sweep.
+$probeDead = New-Variant -Name 'probe-dead' -SystemFile -RealHostProbe -FakeProbes `
+    -DnsIps $fiveDns -AliveIps @() -AliveEmpty -Runner '@()'
+New-HostsFile $hosts $plainHosts
+$before = File-Hash $hosts
+$r = Invoke-Script $probeDead @('-NoZapret', '-HostsFile', $hosts, '-IgnoreVpn', '-NoRestart')
+Check 'probe: 0 of 5 answering -> not pinned and names the next step' `
+    ($r.Exit -eq 2 -and
+     (Has $r 'cdn.discordapp.com: 0 of 5 answered - checking other addresses') -and
+     (Has $r 'Next step:') -and
+     (Count-Lines $hosts 'cdn\.discordapp\.com') -eq 0 -and
+     (File-Hash $hosts) -eq $before) `
+    ("exit=$($r.Exit)")
+
+# The same five answers in the opposite order: same set of pins. This is the bug
+# the old one-sample check had - whichever address DNS returned first decided.
+$probeReverse = New-Variant -Name 'probe-reverse' -SystemFile -RealHostProbe -FakeProbes `
+    -DnsIps @($fiveDns[4..0]) -AliveIps $twoAlive -Runner '@()'
+New-HostsFile $hosts $plainHosts
+$r = Invoke-Script $probeReverse @('-NoZapret', '-HostsFile', $hosts, '-IgnoreVpn', '-NoRestart')
+Check 'probe: reversed DNS order gives the same verdict and the same pins' `
+    ($r.Exit -eq 0 -and
+     (Has $r 'cdn.discordapp.com: 2 of 5 answered') -and
+     (Count-Lines $hosts 'cdn\.discordapp\.com') -eq 2 -and
+     (Count-Lines $hosts '^162\.159\.129\.232 cdn\.discordapp\.com') -eq 1 -and
+     (Count-Lines $hosts '^162\.159\.131\.232 cdn\.discordapp\.com') -eq 1 -and
+     (File-Hash $hosts) -eq $firstHash) `
+    ("exit=$($r.Exit)")
+
+# The same run again on the block it just wrote: the sorted pins make the text
+# identical, so there is no write, no backup and no client restart.
+$probeSecond = New-Variant -Name 'probe-second' -SystemFile -RealHostProbe -FakeProbes `
+    -DnsIps $fiveDns -AliveIps $twoAlive -Runner "@('Discord')"
+$backupsBefore = @(Get-ChildItem -Path ("{0}.bak-*" -f $hosts) -ErrorAction SilentlyContinue).Count
+$r = Invoke-Script $probeSecond @('-NoZapret', '-HostsFile', $hosts, '-IgnoreVpn')
+$backupsAfter = @(Get-ChildItem -Path ("{0}.bak-*" -f $hosts) -ErrorAction SilentlyContinue).Count
+Check 'probe: a second run on the same pins says already correct and writes nothing' `
+    ($r.Exit -eq 0 -and
+     (Has $r 'The address list is already correct - nothing to change.') -and
+     -not (Has $r 'Address list updated') -and
+     (File-Hash $hosts) -eq $firstHash -and
+     $backupsAfter -eq $backupsBefore -and
+     -not (Has $r '[test] stop Discord')) `
+    ("exit=$($r.Exit) backups=$backupsBefore->$backupsAfter")
+
+# A healthy host with a dead pin in the block: the pin must go, everything else
+# must stay, and the file must be written exactly once.
+$staleHostsPath = Join-Path $testRoot 'hosts-stale.txt'
+$staleText = "# >>> discord-media-pin (auto) >>>`r`n10.0.0.1 media.discordapp.net`r`n# <<< discord-media-pin (auto) <<<`r`n127.0.0.1 localhost`r`n"
+New-HostsFile $staleHostsPath $staleText
+$probeStale = New-Variant -Name 'probe-stale' -SystemFile -RealHostProbe -FakeProbes `
+    -DnsIps $fiveDns -AliveIps $fiveDns -Runner "@('Discord')"
+$r = Invoke-Script $probeStale @('-NoZapret', '-HostsFile', $staleHostsPath, '-IgnoreVpn', '-NoRestart')
+$staleBackups = @(Get-ChildItem -Path ("{0}.bak-*" -f $staleHostsPath) -ErrorAction SilentlyContinue).Count
+Check 'probe: a healthy host drops a stale pin, keeps other lines and rewrites once' `
+    ($r.Exit -eq 0 -and
+     (Has $r 'dropping 1 stale pin(s): 10.0.0.1') -and
+     (Count-Lines $staleHostsPath '^10\.0\.0\.1 ') -eq 0 -and
+     (Count-Lines $staleHostsPath '^127\.0\.0\.1 localhost') -eq 1 -and
+     (Count-Lines $staleHostsPath 'discord-media-pin') -eq 0 -and
+     $staleBackups -eq 1) `
+    ("exit=$($r.Exit) backups=$staleBackups")
+
+# The cdn case from the 04.12 log: the first address hangs, the second answers.
+# Pinning the one that answered - not "cdn is dead" - is the correct verdict.
+$cdnHang = @('162.159.128.232', '162.159.129.232', '162.159.130.232', '162.159.131.232', '162.159.132.232')
+$cdnAnswering = @('162.159.129.232', '162.159.130.232', '162.159.131.232', '162.159.132.232')
+$probeHang = New-Variant -Name 'probe-cdn-hang' -SystemFile -RealHostProbe -FakeProbes `
+    -DnsIps $cdnHang -AliveIps $cdnAnswering -Runner '@()'
+New-HostsFile $hosts $plainHosts
+$r = Invoke-Script $probeHang @('-NoZapret', '-HostsFile', $hosts, '-IgnoreVpn', '-NoRestart')
+Check 'probe: first cdn address hangs, the rest answer -> pin the answering 4' `
+    ($r.Exit -eq 0 -and
+     (Has $r '162.159.128.232  code=000') -and
+     (Has $r 'timeout (connect)') -and
+     (Has $r 'cdn.discordapp.com: 4 of 5 answered') -and
+     (Has $r 'not answering: 162.159.128.232') -and
+     (Count-Lines $hosts 'cdn\.discordapp\.com') -eq 4 -and
+     (Count-Lines $hosts '^162\.159\.128\.232 ') -eq 0) `
+    ("exit=$($r.Exit)")
 
 # ---------- result ----------
 Write-Host ''

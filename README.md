@@ -6,7 +6,7 @@ The script checks that no VPN is carrying the traffic, starts your zapret config
 
 > **This is a one-time fix.** Run it once and you are done. After that, start zapret the way you always did — `general.bat`, `service.bat` or your shortcut — and open Discord normally. Run this file again only if images break again. It is **not** a Discord launcher and **not** an everyday step. The full explanation is in [Everyday use](#everyday-use--this-file-is-not-a-discord-launcher).
 
-**Version 1.10.1** · [Changelog](CHANGELOG.md) · [Releases](https://github.com/TestSoulja/discord-media-hosts-fix/releases)
+**Version 1.11.0** · [Changelog](CHANGELOG.md) · [Releases](https://github.com/TestSoulja/discord-media-hosts-fix/releases)
 
 * [Русское описание — ниже](#русский)
 
@@ -26,11 +26,11 @@ The script checks that no VPN is carrying the traffic, starts your zapret config
 
 All three are in this repository. Do not download only the `.bat`: it needs the `.ps1` in the same folder.
 
-**2. Where to put them:** into your zapret folder — the one that contains `service.bat` and `bin\winws.exe`. Copy the three files there, next to `general.bat`:
+**2. Where to put them:** into your zapret folder - the one that contains `service.bat` and `bin\winws2.exe` (zapret-discord-youtube 2.0.0) or `bin\winws.exe` (older builds). Copy the three files there, next to `general.bat`:
 
 ```
 D:\zapret\
-  bin\winws.exe
+  bin\winws2.exe      (2.0.0; older builds: bin\winws.exe)
   lists\
   service.bat
   general.bat
@@ -98,7 +98,7 @@ The script looks for zapret only in its own folder, so this argument is required
 
 ## Why zapret alone does not fix this
 
-On some networks the Discord media CDN (`media.discordapp.net`, `images-ext-1/2.discordapp.net`) is blocked **by destination IP address**, not by domain name. The diagnostic signature is:
+On some networks the Discord media CDN (`media.discordapp.net`, `images-ext-1/2.discordapp.net`, and `cdn.discordapp.com` for attachments) is blocked **by destination IP address**, not by domain name. The diagnostic signature is:
 
 ```
 TCP 443 to 162.159.128.232        -> connects
@@ -115,19 +115,19 @@ The only thing that works is a **different destination address** that serves the
 
 1. Refuses to run while a VPN or TUN tunnel carries the default route (exit code `3`): pinned addresses are not reachable through a tunnel, so nothing would be fixed. Started from the `.bat`, it instead offers a choice — stop and keep the VPN off, or continue with the VPN on (see [When continuing with the VPN on is safe](#when-continuing-with-the-vpn-on-is-safe)).
 2. Reads the configs (`general.bat`, `general (ALT11).bat`, …) from the folder it lives in.
-3. Starts the remembered config (or `general.bat`), waits for `winws.exe`, then waits a few seconds so WinDivert really attaches before the first probe.
+3. Starts the remembered config (or `general.bat`), waits for the bypass process (`winws2.exe` on zapret 2.0.0, `winws.exe` on older builds), then waits a few seconds so WinDivert really attaches before the first probe.
 4. Checks four seed addresses of `media.discordapp.net` through the bypass. If they answer, that config stays.
 5. If they do not, asks a control question — does `discord.com` load through this bypass at all — and names which of the two it is: only the media hosts are cut, or the bypass is not beating the DPI. Then stops the bypass and starts the next config and repeats, through every config found in the folder. When even TCP 443 does not connect, no desync can help and the switching stops.
-6. Checks the three Discord media hosts. If all answer, `hosts` is left alone — that is the normal second and later run.
+6. Checks the four Discord media hosts, including `cdn.discordapp.com` for attachments, address by address: the A records are queried directly (not through `hosts`), and every address is requested on its own with `--resolve`, a 3 s connect timeout and a 4 s total timeout. The verdict is "all / some / none", so the DNS answer order cannot flip it: all answered → nothing is pinned; some answered → exactly those are pinned and the silent ones are named; none → nothing is pinned and the run names the next step. A stale pin (a dead test address, an address that rotated away) is removed even when the host itself answers.
 7. Probes the whole known Cloudflare range for the Discord CDN in parallel, plus whatever the resolver hands out for `media.discordapp.net`, and keeps the addresses that answer. Because the resolver is asked too, a run also recovers when the pinned addresses have rotated. A network where only a few of them answer still ends with pins. If nothing answers, the first dozen are retried with twice the timeout. Measured twice on a network where no address answered at all: 57–58 seconds in total, of which 48 are the two probe passes — two `curl --parallel` processes, never one per address. A build older than 7.66 prints `this curl has no --parallel - checking one address at a time (slower)` and probes the list one address at a time: just over five minutes for the same range (28 × 6 s + 12 × 12 s ≈ 312 s). If the parallel pass comes back with fewer records than it was given, the script says `the parallel probe reported N of M addresses - at most six of the rest are retried one by one` and probes no more than six of the missing addresses one at a time — a broken batch no longer turns into minutes of separate processes. Both lines are progress output on the console, not an error: the run continues with whatever it did get.
-8. Writes them into `hosts`, one line per hostname per address — 12 lines when four addresses answer. After the write, every pinned name is requested through `hosts`: a run reports success only when the name really resolves and the node serves it.
-9. Flushes the DNS cache. Restarts the Discord client that was running (Stable / PTB / Canary / Development) when `hosts` changed or the bypass was started/replaced; a client that was not running is never launched. `-RestartDiscord` forces the restart, `-NoRestart` turns it off.
+8. Writes them into `hosts`, one line per hostname per address - up to 16 lines when four addresses answer for all four hostnames. Addresses are sorted by IP, so the same set always produces the same text. Each host gets its own decision: a host that answers normally is not pinned, and `cdn.discordapp.com` is pinned only when it does not answer normally and an alternative address answers for it. A second run with the same answer says `the address list is already correct`, writes nothing, creates no backup and does not restart Discord. After the write, every pinned name is requested through `hosts`: a run reports success only when the name really resolves and the node serves it.
+9. Flushes the DNS cache. Restarts the Discord client that was running (Stable / PTB / Canary / Development) when `hosts` changed or the bypass was started/replaced; a client that was not running is never launched. `-RestartDiscord` forces the restart, `-NoRestartDiscord` turns it off (`-NoRestart` is the old synonym); `-NoLaunch` leaves zapret itself alone.
 
 If no address answers, nothing is written and the script exits with code `2` — after naming the real cause: by name (Discord works, only the media hosts are cut), by config (even `discord.com` fails through the bypass) or by address (TCP 443 never connects). When nothing connects at all, it also checks whether only port 443 is cut, the addresses themselves are dropped, the TLS handshake is killed, or the machine itself refuses — four different situations with four different answers. Every `hosts` write is read back and verified, and every pinned name is then requested through `hosts`: if a security product restores the old file, or the pinned node refuses the name, the script says so and exits with code `1` instead of reporting success. It never pins a dead address, and it never edits zapret's configs, lists or `service.bat`. A zapret installed as a Windows service is never killed and replaced.
 
 ## Requirements
 
-- A zapret bundle (for example the Flowseal / `zapret-discord-youtube` style build) with `winws.exe` in `bin\` or in the root
+- A zapret bundle (for example the Flowseal / `zapret-discord-youtube` style build). zapret-discord-youtube 2.0.0 uses the zapret2 core: `bin\winws2.exe`, process `winws2`. Older builds (1.10.4 and earlier) use `bin\winws.exe` or `winws.exe` in the root, process `winws`; both layouts are supported
 - Windows 10 1803+ or Windows 11, Windows PowerShell 5.1 (built in)
 - `curl.exe` (built into Windows since 1803; if missing, a known-good address list is used)
 - Administrator rights — the `.bat` asks for them itself
@@ -148,7 +148,9 @@ Options (pass them through the `.bat` or call the `.ps1` from an elevated PowerS
 | `-Remove` | delete the pin block and exit |
 | `-Force` | re-probe and re-pin even if everything already works; when `curl.exe` is missing it also pins the known-good list, and says the result is unverified |
 | `-DryRun` | print the resulting `hosts`, change nothing |
-| `-NoRestart` | do not touch the Discord client |
+| `-NoRestart` | do not restart the Discord client (old synonym of `-NoRestartDiscord`) |
+| `-NoRestartDiscord` | do not restart the Discord client |
+| `-NoLaunch` | do not start or restart zapret; check and pin hosts only |
 | `-RestartDiscord` | restart the Discord client even when nothing changed, and after `-Remove` (a closed client is not launched) |
 | `-NoZapret` | do not look for or start zapret, only pin hosts |
 | `-IgnoreVpn` | same as answering 2 to the VPN question: continue even when a VPN carries the default route (the run then says everything was measured through the tunnel) |
@@ -160,7 +162,7 @@ Options (pass them through the `.bat` or call the `.ps1` from an elevated PowerS
 | `-Prompt` | show the config menu instead of choosing automatically |
 | `-NoPrompt` | never ask anything: no config menu, no VPN question |
 | `-HostsFile <path>` | alternate `hosts` file (for testing) |
-| `-Hosts <name...>` | hostnames to pin (default: the three Discord media hosts) |
+| `-Hosts <name...>` | hostnames to pin (default: the four Discord media hosts, including `cdn.discordapp.com`) |
 | `-ExtraIPs <ip...>` | additional candidate addresses to probe first |
 | `-Version` | print the script version and exit (no admin rights needed) |
 
@@ -223,7 +225,7 @@ Only in one place:
 
 Nothing else is scanned - no parent folder, no `C:\zapret` / `D:\zapret` guesses. On a machine with several zapret copies that keeps the answer predictable: the bundle used is always the one holding the three files (or the one you named).
 
-A folder counts as a zapret folder when it contains `bin\winws.exe`, `winws.exe` or `service.bat`. Configs are picked as: the one that worked last time, then `general.bat`, then any `general*.bat`, then the rest; every config found is tried (`-MaxConfigs N` limits the sweep). `service.bat`, installers and helper scripts are skipped.
+A folder counts as a zapret folder when it contains `bin\winws2.exe`, `bin\winws.exe`, `winws2.exe`, `winws.exe`, `service.bat` or the bundle's `general*.bat` (a folder that only looks like zapret is accepted in hosts-only mode, with the unknown binary named). The config is started through its own `.bat`; the exe is not guessed. Configs are picked as: the one that worked last time, then `general.bat`, then any `general*.bat`, then the rest; every config found is tried (`-MaxConfigs N` limits the sweep). `service.bat`, installers and helper scripts are skipped.
 
 ## What exactly is changed on the machine
 
@@ -232,7 +234,7 @@ Only this block, appended to `C:\Windows\System32\drivers\etc\hosts`:
 ```
 # >>> discord-media-pin (auto) >>>
 162.159.141.232 media.discordapp.net
-... 12 lines, 3 hostnames x 4 addresses ...
+... up to 16 lines, 4 hostnames x 4 addresses (a working host is not pinned) ...
 # <<< discord-media-pin (auto) <<<
 ```
 
@@ -241,11 +243,11 @@ Safety details:
 - the existing file is backed up as `hosts.bak-YYYYMMDD-HHmmss` before every write (the last 5 backups are kept);
 - the read-only attribute and the file encoding (ANSI or UTF-8 with BOM) are preserved;
 - re-running is idempotent: an old block is replaced, other entries are untouched;
-- the write is verified twice: the text is read back, then every pinned hostname is requested through `hosts`. A node that answers `403`/`421` or does not answer at all is reported and the run exits with code `1`, so "updated" never means "pinned something that cannot work";
+- the write is verified twice: the text is read back, then every pinned hostname is requested through `hosts` (at a missing attachment path - the CDN answers `403` on its bare root even when it serves the name). A node that answers `403`/`421` or does not answer at all is reported and the run exits with code `1`, so "updated" never means "pinned something that cannot work";
 - no changes to DNS settings, firewall, proxy, routing or the registry;
 - nothing about the antivirus or firewall is changed either: no exclusions, no settings, no reading of its logs. The script only looks at the certificate a site presents and reports what it sees. It deliberately does not ask Windows for the antivirus state (`SecurityCenter2`): on a machine where the product had already been removed, that query once returned two ghost Kaspersky entries, and a report built on it would have lied;
 - zapret itself is not modified — the script only starts the config you already have;
-- other sites, LAN names and `cdn.discordapp.com` are not affected;
+- other sites and LAN names are not affected; `cdn.discordapp.com` is checked and pinned only when it does not answer normally;
 - it is a one-shot run: **no service, no scheduled task, no autostart entry, no background process**. When the script exits, nothing of it keeps running, so it cannot reset, restart or re-pin anything on its own later;
 - the Discord client is restarted at most once per run, and only if it was already open: the script never launches a closed client and never touches it again afterwards;
 - nothing else is written: just `hosts` (plus its backups) and `%LOCALAPPDATA%\discord-media-hosts-fix\last-config.txt`, which is only read on the next manual run.
@@ -264,7 +266,7 @@ Safety details:
 
 **"then was unexpected at this time" and nothing runs (exit code `255`)** — this is the broken entry point of 1.10.0: an unescaped parenthesis in `fix-discord-media.bat` ended a cmd block, so cmd rejected the whole file before running anything. 1.10.1 fixes it. Download the current release and replace the three files; nothing is wrong with your machine, your zapret folder or the `.ps1`.
 
-**"All Discord media hosts answer — the pins are fine, hosts left as is"** — the script checked all three hosts through the running bypass and each one responded, so it left `hosts` alone on purpose. That is the normal state on the second and later runs. If Discord still shows broken images, close it completely (tray icon too) and open it again: a running client keeps its old addresses until restart. To re-probe and re-pin anyway, run with `-Force`. With a VPN on, this check can also pass while Discord still fails. If the client is open, the script now says so by name and suggests `-RestartDiscord`, which restarts it for you.
+**"All Discord media hosts answer - the pins are fine, hosts left as is"** - the script checked all four hosts through the running bypass and each one responded, so it left `hosts` alone on purpose. That is the normal state on the second and later runs. If Discord still shows broken images, close it completely (tray icon too) and open it again: a running client keeps its old addresses until restart. To re-probe and re-pin anyway, run with `-Force`. With a VPN on, this check can also pass while Discord still fails. If the client is open, the script now says so by name and suggests `-RestartDiscord`, which restarts it for you.
 
 **"VPN is on: … Nothing was changed." (exit code `3`)** — the VPN carries all traffic, so the fixed addresses are unreachable. Started from the `.bat`, the script offers a choice instead of only stopping: classic (turn the VPN off and run again) or continue with the VPN on. Choose the second one only if you know the tunnel does not carry Discord traffic — see [When continuing with the VPN on is safe](#when-continuing-with-the-vpn-on-is-safe). `-IgnoreVpn` answers that question from the command line.
 
@@ -289,7 +291,7 @@ In every case `hosts` is left unchanged on purpose: no dead address is pinned. T
 
 **"fix-discord-media.ps1 is missing next to this file"** — the archive was unpacked without it, or an antivirus quarantined the script after unpacking. Restore it from quarantine (or unpack the archive again) and run the `.bat` again; the `.bat` alone cannot do anything.
 
-**"winws.exe did not appear … The file itself is gone"** — an antivirus deleted the binary. Restore the zapret bundle or allow its folder, then run the file again. If `winws.exe` is still there but the bypass never starts, an antivirus may be blocking the WinDivert driver it loads. The script cannot see that directly: it only sees that `winws.exe` did not appear or that connections are refused. Check the antivirus log for a blocked driver, allow it, and run the file again.
+**"The bypass process (winws.exe or winws2.exe) did not appear … The file itself is gone"** — an antivirus deleted the binary. Restore the zapret bundle or allow its folder, then run the file again. If the binary is still there but the bypass never starts, an antivirus may be blocking the WinDivert driver it loads. The script cannot see that directly: it only sees that the bypass process did not appear or that connections are refused. Check the antivirus log for a blocked driver, allow it, and run the file again.
 
 **"Could not write hosts"** — usually Microsoft Defender *Controlled folder access*. Allow the change for a minute, or add `powershell.exe` as an allowed app.
 
@@ -311,7 +313,7 @@ This is a versioned project, not a loose set of scripts.
 - Release checklist: bump `$AppVersion` → update the version line in README → add a CHANGELOG entry → commit → tag `v<version>` → push the tag.
 - Manual fallback: `powershell -ExecutionPolicy Bypass -File .\build-release.ps1 -Tag v<version>`, then upload `dist/discord-media-hosts-fix.zip` and `dist/SHA256SUMS` to the release.
 
-The current release is **v1.10.1**.
+The current release is **v1.11.0**.
 
 Version 1.10.0 never started: an unescaped `)` in the missing-`.ps1` message closed the `.bat` block and cmd rejected the whole file (`then was unexpected at this time`). If you have 1.10.0, replace it with 1.10.1. The 1.10.0 page stays up with its own archive and a warning at the top; 1.10.1 is a separate release, not a re-upload.
 
@@ -325,7 +327,7 @@ MIT. Do whatever you want, no warranty. See [LICENSE](LICENSE).
 
 Однокликовый фикс для случая, когда **zapret уже запущен, а картинки в Discord всё равно не грузятся** — «Не удалось загрузить изображение», пустые аватарки, нет стикеров, эмодзи и вложений, при этом текст и голос работают.
 
-Скрипт проверяет, что трафик не уходит в VPN, поднимает ваш конфиг zapret (если `winws.exe` не запущен), при необходимости сам перезапускает его со следующим конфигом — перебирая все найденные в папке конфиги, пока один не заработает, — параллельно проверяет весь известный диапазон Cloudflare для медиа-CDN Discord и то, что резолвер сейчас выдаёт для `media.discordapp.net`, оставляет только те адреса, что реально отвечают, прописывает их в `hosts` Windows — в отдельном помеченном блоке — и проверяет каждое имя через записанные адреса. Потом перезапускает Discord, если ему есть что подхватить: изменились адреса или обход был запущен/сменён при уже открытом клиенте.
+Скрипт проверяет, что трафик не уходит в VPN, поднимает ваш конфиг zapret (если `winws2.exe` или `winws.exe` не запущен), при необходимости сам перезапускает его со следующим конфигом — перебирая все найденные в папке конфиги, пока один не заработает, — параллельно проверяет весь известный диапазон Cloudflare для медиа-CDN Discord и то, что резолвер сейчас выдаёт для `media.discordapp.net`, оставляет только те адреса, что реально отвечают, прописывает их в `hosts` Windows — в отдельном помеченном блоке — и проверяет каждое имя через записанные адреса. Потом перезапускает Discord, если ему есть что подхватить: изменились адреса или обход был запущен/сменён при уже открытом клиенте.
 
 Помогает и когда отвечает меньшинство диапазона, и когда закреплённые адреса сдвинулись: проверяются весь известный диапазон и ответы резолвера. Не помогает, когда не отвечает ни один адрес или TLS рвётся по имени, — тогда скрипт называет причину и ничего не пишет.
 
@@ -347,11 +349,11 @@ MIT. Do whatever you want, no warranty. See [LICENSE](LICENSE).
 
 Скачивать один `.bat` нельзя: без `.ps1` в той же папке он не заработает.
 
-**2. Куда положить:** в папку своей сборки zapret — ту, где лежат `service.bat` и `bin\winws.exe`. Скопируйте туда все три файла, рядом с `general.bat`:
+**2. Куда положить:** в папку своей сборки zapret — ту, где лежат `service.bat` и `bin\winws2.exe` (zapret-discord-youtube 2.0.0) или `bin\winws.exe` (старые сборки). Скопируйте туда все три файла, рядом с `general.bat`:
 
 ```
 D:\zapret\
-  bin\winws.exe
+  bin\winws2.exe      (2.0.0; старые сборки: bin\winws.exe)
   lists\
   service.bat
   general.bat
@@ -446,7 +448,9 @@ fix-discord-media.bat -ZapretDir "D:\zapret"              :: сборка леж
 fix-discord-media.bat -Config "general (ALT11).bat"       :: только этот конфиг, без переключения
 fix-discord-media.bat -MaxConfigs 5                       :: перебрать не все конфиги, а первые 5
 fix-discord-media.bat -NoZapret                           :: только пиннинг, zapret не трогать
+fix-discord-media.bat -NoLaunch                           :: не запускать и не перезапускать zapret
 fix-discord-media.bat -Force -NoRestart                   :: прописать и не перезапускать Discord
+fix-discord-media.bat -Force -NoRestartDiscord            :: то же самое, новое имя переключателя
 fix-discord-media.bat -RestartDiscord                     :: перезапустить Discord, даже если ничего не менялось
 fix-discord-media.bat -Remove -RestartDiscord             :: снять пиннинг и перезапустить Discord
 fix-discord-media.bat -IgnoreVpn                          :: ответить «2» на вопрос про VPN из командной строки
@@ -500,7 +504,7 @@ This one works - keeping it.
 
 Больше ничего не сканируется — ни родительская папка, ни `C:\zapret` / `D:\zapret`. Когда на машине несколько сборок, так всегда понятно, какая из них используется: та, где лежат три файла (или та, что указана вручную).
 
-Папка считается сборкой zapret, если в ней есть `bin\winws.exe`, `winws.exe` или `service.bat`. Конфиг выбирается так: сработавший в прошлый раз, затем `general.bat`, затем любой `general*.bat`, затем остальные; пробуется каждый найденный (`-MaxConfigs N` ограничивает перебор). Служебные вроде `service.bat` пропускаются.
+Папка считается сборкой zapret, если в ней есть `bin\winws2.exe`, `bin\winws.exe`, `winws2.exe`, `winws.exe`, `service.bat` или `general*.bat` самой сборки (папка, которая только похожа на zapret, принимается в режиме only-hosts с названным незнакомым бинарником). Конфиг запускается через свой `.bat`, имя exe не угадывается. Конфиг выбирается так: сработавший в прошлый раз, затем `general.bat`, затем любой `general*.bat`, затем остальные; пробуется каждый найденный (`-MaxConfigs N` ограничивает перебор). Служебные вроде `service.bat` пропускаются.
 
 ### Что именно меняется
 
@@ -509,18 +513,20 @@ This one works - keeping it.
 ```
 # >>> discord-media-pin (auto) >>>
 162.159.141.232 media.discordapp.net
-... 12 строк: 3 хоста x 4 адреса ...
+... до 16 строк: 4 хоста x 4 адреса (рабочий хост не пинится) ...
 # <<< discord-media-pin (auto) <<<
 ```
 
-Перед каждой записью делается `hosts.bak-дата-время` (хранятся 5 последних), атрибут «только чтение» и кодировка файла сохраняются, повторный запуск заменяет блок, а не дублирует. Запись проверяется дважды: текст перечитывается, затем каждое привязанное имя запрашивается через `hosts`. Узел, который ответил `403`/`421` или не ответил вовсе, успехом не считается: скрипт называет имя и выходит с кодом `1`, чтобы «адреса обновлены» не означало «картинки по-прежнему битые».
+Проверка идёт по каждому A-адресу, а не одним замером: адреса запрашиваются у DNS напрямую (не через `hosts`), каждый проверяется отдельно через `--resolve` с таймаутами 3 с на соединение и 4 с всего. Вердикт по хосту — «все / часть / ни один»: все ответили — не пинить, часть — пинить ответившие и назвать молчащие, ни один — не пинить и назвать следующий шаг. Порядок ответов DNS на вердикт не влияет. Устаревший пин (мёртвый тестовый адрес или адрес, который больше не отвечает) удаляется, даже если сам хост отвечает. Адреса в блоке сортируются по IP: один и тот же набор даёт один и тот же текст, поэтому повторный прогон пишет «the address list is already correct», ничего не меняет, не делает бэкап и не перезапускает Discord.
+
+Перед каждой записью делается `hosts.bak-дата-время` (хранятся 5 последних), атрибут «только чтение» и кодировка файла сохраняются, повторный запуск заменяет блок, а не дублирует. Запись проверяется дважды: текст перечитывается, затем каждое привязанное имя запрашивается через `hosts` (по пути к несуществующему вложению: на голом корне CDN отвечает `403`, даже когда имя обслуживается). Узел, который ответил `403`/`421` или не ответил вовсе, успехом не считается: скрипт называет имя и выходит с кодом `1`, чтобы «адреса обновлены» не означало «картинки по-прежнему битые».
 
 Что скрипт **не** делает:
 
 - не ставит службу, задачу в планировщике, автозапуск или фоновый процесс — после выхода из скрипта от него ничего не остаётся в памяти и в системе, поэтому сам по себе он никогда не перезапустит Discord, не перепишет адреса и не «сбросит» настройку;
 - не трогает DNS, фаервол, прокси, маршруты и реестр, не меняет конфиги zapret и `service.bat`;
 - не трогает антивирус: ни исключений, ни настроек, ни журналов, ни состояния защиты — скрипт смотрит только сертификат, который показывает сайт, и пишет то, что увидел. Состояние антивируса он намеренно не запрашивает (`SecurityCenter2`): на машине, где продукт уже удалён, такой запрос однажды вернул два «призрачных» Kaspersky — отчёт на его основе врал бы;
-- не затрагивает другие сайты, имена в локальной сети и `cdn.discordapp.com`;
+- не затрагивает другие сайты и имена в локальной сети; `cdn.discordapp.com` проверяется и пинится только если не отвечает обычным путём;
 - не запускает Discord, если он был закрыт: клиент перезапускается не более одного раза за прогон и только если уже работал;
 - не пишет ничего, кроме `hosts` (и его бэкапов) и `%LOCALAPPDATA%\discord-media-hosts-fix\last-config.txt`; последний читается только при следующем ручном запуске.
 
@@ -551,8 +557,8 @@ This one works - keeping it.
 - **«The address list disappeared right after it was written»** — что-то защищает `hosts` и вернуло файл обратно (антивирус или Defender *Controlled folder access*). Так фикс не удержится: разрешите изменение и запустите снова. Код выхода `1`.
 - **«The addresses are in hosts, but the names do not answer through them»** — блок записан, но узлы за этими адресами не обслуживают медиа-хост Discord: `403`/`421` значит «узел ответил и отказал имени», «no answer» — «не ответил вовсе». Блок остаётся в `hosts` (снять — `remove-pins.bat`), но прогон успехом не считается и выходит с кодом `1`: картинки были бы битыми. Запустите файл ещё раз — адреса меняются; если повторяется, значит записанные адреса не на пути: проверьте, что VPN выключен и обход запущен.
 - **«fix-discord-media.ps1 is missing next to this file»** — архив распаковали без него или антивирус унёс скрипт в карантин после распаковки. Восстановите файл из карантина (или распакуйте архив заново) и запустите `.bat` снова: один `.bat` ничего не сделает.
-- **«winws.exe did not appear … The file itself is gone»** — антивирус удалил бинарник. Восстановите бандл zapret или разрешите его папку, затем запустите снова. Если `winws.exe` на месте, а обход так и не стартует, антивирус может блокировать драйвер WinDivert, который тот загружает. Напрямую скрипт этого не видит: он видит только, что `winws.exe` не появился или что соединения отвергаются. Посмотрите в логе антивируса блокировку драйвера, разрешите её и запустите файл снова.
-- **«All Discord media hosts answer — the pins are fine, hosts left as is»** — скрипт проверил все три хоста через работающий обход, каждый ответил, поэтому `hosts` он намеренно не трогал. Это нормальное состояние при втором и последующих запусках. Если в Discord картинки всё равно битые — закройте его полностью (включая иконку в трее) и откройте снова: работающий клиент держит старые адреса до перезапуска. Перепроверить и перепинить принудительно — запуск с `-Force`. При включённом VPN эта проверка тоже может пройти, хотя Discord будет ломаться. Если клиент открыт, скрипт теперь называет его и предлагает `-RestartDiscord` — перезапустит сам.
+- **«The bypass process (winws.exe or winws2.exe) did not appear … The file itself is gone»** — антивирус удалил бинарник. Восстановите бандл zapret или разрешите его папку, затем запустите снова. Если бинарник на месте, а обход так и не стартует, антивирус может блокировать драйвер WinDivert, который тот загружает. Напрямую скрипт этого не видит: он видит только, что процесс обхода не появился или что соединения отвергаются. Посмотрите в логе антивируса блокировку драйвера, разрешите её и запустите файл снова.
+- **«All Discord media hosts answer — the pins are fine, hosts left as is»** — скрипт проверил все четыре хоста через работающий обход, каждый ответил, поэтому `hosts` он намеренно не трогал. Это нормальное состояние при втором и последующих запусках. Если в Discord картинки всё равно битые — закройте его полностью (включая иконку в трее) и откройте снова: работающий клиент держит старые адреса до перезапуска. Перепроверить и перепинить принудительно — запуск с `-Force`. При включённом VPN эта проверка тоже может пройти, хотя Discord будет ломаться. Если клиент открыт, скрипт теперь называет его и предлагает `-RestartDiscord` — перезапустит сам.
 - **«Could not write hosts»** — чаще всего Defender *Controlled folder access*: разрешите изменение на минуту.
 - **Блок записался, но картинок нет** — полностью закройте Discord (включая иконку в трее) и откройте снова либо запустите файл с `-RestartDiscord`.
 
@@ -570,6 +576,6 @@ This one works - keeping it.
 - Порядок выпуска: поднять `$AppVersion` → обновить строку версии в README → добавить запись в CHANGELOG → коммит → тег `v<версия>` → пуш тега.
 - Запасной путь: `powershell -ExecutionPolicy Bypass -File .\build-release.ps1 -Tag v<версия>`, затем загрузить `dist/discord-media-hosts-fix.zip` и `dist/SHA256SUMS` в релиз.
 
-Текущий релиз — **v1.10.1**.
+Текущий релиз — **v1.11.0**.
 
 Версия 1.10.0 не запускалась: незаэкранированная `)` в сообщении об отсутствующем `.ps1` закрывала блок `.bat`, и cmd отвергал весь файл (`then was unexpected at this time`). Если у вас 1.10.0 — замените её на 1.10.1. Страница 1.10.0 остаётся со своим архивом и предупреждением сверху; 1.10.1 — отдельный релиз, а не перезаливка.

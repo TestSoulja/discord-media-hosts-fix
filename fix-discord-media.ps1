@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
   fix-discord-media.ps1
 
@@ -9,8 +9,10 @@
 
   So this script does two things in one run, without asking anything:
 
-    1. makes sure your zapret bypass is up AND working: starts a config if
-       winws.exe is not running, and if the Discord media hosts still do not
+    1. makes sure your zapret bypass is up AND working: starts a config through
+       the bundle's own general*.bat when the bypass process (winws2 on zapret
+       2.0.0, winws on older builds) is not running, and
+       if the Discord media hosts still do not
        answer through it, stops that config and tries the next one until one
        gets through - every config found in the zapret folder, in a sensible
        order. When TCP 443 does not connect to the CDN at all, another config
@@ -18,6 +20,8 @@
     2. pins the addresses that actually answer for the Discord media CDN into
        the Windows hosts file, inside a marked block, and restarts Discord when
        it has something new to pick up: rewritten addresses or a new bypass.
+       Each host gets its own decision; cdn.discordapp.com is pinned only when
+       it does not answer normally.
 
   Running the .bat is the whole interaction: elevation, config choice, the
   bypass restart and the Discord restart are automatic. If nothing works, the
@@ -30,7 +34,10 @@
   It is a one-shot fix: no service, no scheduled task, no autostart, nothing
   left running after it returns. Run it again only when you choose to.
 
-  It works with any zapret bundle layout (winws.exe in bin\ or in the root).
+  It works with any zapret bundle layout (bin\winws2.exe for zapret 2.0.0;
+  bin\winws.exe or winws.exe in the root for older builds). The config is always
+  started through the bundle's own general*.bat, so a new core name needs no
+  change here; an unknown binary is named and the run falls back to hosts only.
   It only uses the folder it lives in - copy the three files into the zapret
   bundle, or pass -ZapretDir - and never edits the zapret config itself.
 
@@ -53,7 +60,9 @@
 
   Options:
       -Remove          delete the pin block and exit
-      -NoRestart       do not restart the Discord client
+      -NoRestart       do not restart the Discord client (old name of -NoRestartDiscord)
+      -NoRestartDiscord do not restart the Discord client
+      -NoLaunch        do not start, stop or replace zapret; hosts only
       -RestartDiscord  restart the Discord client even when nothing changed,
                        and after -Remove
                        (a closed client is not launched, only a running one)
@@ -90,6 +99,8 @@
 param(
     [switch]$Remove,
     [switch]$NoRestart,
+    [switch]$NoLaunch,
+    [switch]$NoRestartDiscord,
     [switch]$RestartDiscord,
     [switch]$DryRun,
     [switch]$Force,
@@ -107,15 +118,20 @@ param(
     [string[]]$Hosts = @(
         'media.discordapp.net',
         'images-ext-1.discordapp.net',
-        'images-ext-2.discordapp.net'
+        'images-ext-2.discordapp.net',
+        'cdn.discordapp.com'
     ),
     [string[]]$ExtraIPs = @()
 )
 
 # Single source of truth for the version. Keep in sync with CHANGELOG.md.
-$AppVersion = '1.10.1'
+$AppVersion = '1.11.0'
 
 $ErrorActionPreference = 'Stop'
+
+# -NoRestart is the old spelling of -NoRestartDiscord. -NoLaunch is separate:
+# it forbids starting or restarting zapret, not touching the Discord client.
+if ($NoRestartDiscord) { $NoRestart = $true }
 
 if ($Version) {
     "fix-discord-media $AppVersion"
@@ -129,7 +145,7 @@ $Hosts = @($Hosts | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim(
 $ExtraIPs = @($ExtraIPs | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 
 if (-not $Hosts -or $Hosts.Count -eq 0) {
-    $Hosts = @('media.discordapp.net', 'images-ext-1.discordapp.net', 'images-ext-2.discordapp.net')
+    $Hosts = @('media.discordapp.net', 'images-ext-1.discordapp.net', 'images-ext-2.discordapp.net', 'cdn.discordapp.com')
 }
 
 $pinStart = '# >>> discord-media-pin (auto) >>>'
@@ -174,9 +190,10 @@ $altPorts = @(2053, 2083, 2087, 2096)
 # public CA is never named after security software, so a match is proof.
 $tlsInterceptors = '(?i)kaspersky|eset|avast|avg|bitdefender|dr\.?web|avira|comodo|sophos|trend ?micro|zscaler|fortinet|palo ?alto|cisco|netskope|blue ?coat|mcafee|g ?data|emsisoft|adguard|qihoo'
 
-# How long a started config gets to show winws.exe before the start counts as
-# failed. Tests shorten it; 30 s is what a real machine needs with antivirus.
-$winwsStartWaitSec = 30
+# How long a started config gets to show the bypass process before the start
+# counts as failed. Tests shorten it; 30 s is what a real machine needs with
+# antivirus.
+$bypassStartWaitSec = 30
 
 function Write-Step {
     param([string]$Text, [string]$Color = 'Gray')
@@ -189,8 +206,35 @@ function Test-Admin {
     return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
+# The one place that knows what a zapret bypass binary is called. zapret 2.0.0
+# (zapret2) ships bin\winws2.exe and runs as winws2; older bundles ship
+# bin\winws.exe or winws.exe in the root and run as winws. Every lookup, process
+# check, service check and message goes through these two functions.
+function Get-ZapretBinaryInfo {
+    return [pscustomobject]@{
+        ExeNames     = @('bin\winws2.exe', 'winws2.exe', 'bin\winws.exe', 'winws.exe')
+        ProcessNames = @('winws2', 'winws')
+    }
+}
+
+function Get-ZapretExePath {
+    param([string]$Dir)
+
+    if (-not $Dir) { return '' }
+    foreach ($name in (Get-ZapretBinaryInfo).ExeNames) {
+        $path = Join-Path $Dir $name
+        if (Test-Path -LiteralPath $path) { return $path }
+    }
+    return ''
+}
+
+function Get-ZapretRunningProcess {
+    $names = (Get-ZapretBinaryInfo).ProcessNames
+    return @(Get-Process -Name $names -ErrorAction SilentlyContinue)
+}
+
 function Test-Winws {
-    return [bool](Get-Process -Name 'winws' -ErrorAction SilentlyContinue)
+    return [bool](@(Get-ZapretRunningProcess).Count)
 }
 
 # Raw TCP connect, no SNI and no TLS: answers "is this address readable at all".
@@ -208,12 +252,12 @@ function Test-TcpPort {
     finally { try { $client.Close() } catch { } }
 }
 
-# True when the running winws.exe belongs to a Windows service. Such a bypass is
-# managed by the service manager, so the script must not kill and replace it.
+# True when a running bypass process belongs to a Windows service. Such a bypass
+# is managed by the service manager, so the script must not kill and replace it.
+# Both winws2 (zapret 2.0.0) and winws (older bundles) are checked.
 function Test-ZapretService {
     try {
-        $pids = @(Get-Process -Name 'winws' -ErrorAction SilentlyContinue |
-            Select-Object -ExpandProperty Id)
+        $pids = @(Get-ZapretRunningProcess | Select-Object -ExpandProperty Id)
         if ($pids.Count -eq 0) { return $false }
         $svc = Get-CimInstance Win32_Service -ErrorAction SilentlyContinue |
             Where-Object { $pids -contains [int]$_.ProcessId }
@@ -252,13 +296,14 @@ function Get-VpnDefaultRoute {
 }
 
 function Stop-Winws {
-    Get-Process -Name 'winws' -ErrorAction SilentlyContinue |
+    Get-ZapretRunningProcess |
         Stop-Process -Force -ErrorAction SilentlyContinue
     for ($i = 0; $i -lt 20 -and (Test-Winws); $i++) { Start-Sleep -Milliseconds 250 }
 }
 
-# Starts a zapret config and waits until winws.exe is there and had a moment to
-# attach WinDivert, otherwise the very first probe would run before filtering.
+# Starts a zapret config and waits until the bypass process is there and had a
+# moment to attach WinDivert, otherwise the very first probe would run before
+# filtering.
 function Start-ZapretConfig {
     param([string]$Path)
 
@@ -268,18 +313,17 @@ function Start-ZapretConfig {
     Write-Step ("Starting the bypass: {0}" -f (Split-Path -Leaf $Path)) 'Gray'
     Start-Process -FilePath $Path -WorkingDirectory (Split-Path -Parent $Path) | Out-Null
 
-    $deadline = (Get-Date).AddSeconds($winwsStartWaitSec)
+    $deadline = (Get-Date).AddSeconds($bypassStartWaitSec)
     while ((Get-Date) -lt $deadline -and -not (Test-Winws)) {
         Start-Sleep -Milliseconds 400
     }
     if (-not (Test-Winws)) {
-        Write-Step ("winws.exe did not appear within {0} s." -f $winwsStartWaitSec) 'Yellow'
+        Write-Step ("The bypass process (winws.exe or winws2.exe) did not appear within {0} s." -f $bypassStartWaitSec) 'Yellow'
         # A missing file and a file that never starts look the same in the process
         # list but need different advice: one is an antivirus, the other a block
         # or a broken bundle.
         $folder = Split-Path -Parent $Path
-        $exe = @((Join-Path $folder 'bin\winws.exe'), (Join-Path $folder 'winws.exe')) |
-            Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+        $exe = Get-ZapretExePath -Dir $folder
         if (-not $exe) {
             Write-Step 'The file itself is gone - something deleted it, usually an antivirus.' 'Yellow'
             Write-Step 'Restore the zapret bundle, or allow its folder in the antivirus.' 'Yellow'
@@ -297,9 +341,47 @@ function Start-ZapretConfig {
 function Test-ZapretFolder {
     param([string]$Dir)
     if (-not $Dir -or -not (Test-Path -LiteralPath $Dir)) { return $false }
-    return (Test-Path -LiteralPath (Join-Path $Dir 'bin\winws.exe')) -or
-           (Test-Path -LiteralPath (Join-Path $Dir 'winws.exe')) -or
-           (Test-Path -LiteralPath (Join-Path $Dir 'service.bat'))
+    # A known binary or service.bat is enough, and so is a folder that only looks
+    # like a bundle. The script starts the bundle's own .bat, so it does not need
+    # to know the executable name to accept the folder.
+    return [bool](Get-ZapretExePath -Dir $Dir) -or
+           (Test-Path -LiteralPath (Join-Path $Dir 'service.bat')) -or
+           (Test-ZapretLikeFolder -Dir $Dir)
+}
+
+# A folder that is clearly a zapret bundle even when its binary is not one this
+# script knows: bin\, lists\ or general*.bat. Used only to explain what was found
+# instead of claiming "this is not zapret".
+function Test-ZapretLikeFolder {
+    param([string]$Dir)
+    if (-not $Dir -or -not (Test-Path -LiteralPath $Dir)) { return $false }
+    if (Test-Path -LiteralPath (Join-Path $Dir 'bin')) { return $true }
+    if (Test-Path -LiteralPath (Join-Path $Dir 'lists')) { return $true }
+    if (@(Get-ChildItem -LiteralPath $Dir -Filter 'general*.bat' -File -ErrorAction SilentlyContinue).Count -gt 0) {
+        return $true
+    }
+    return $false
+}
+
+# The executable a bundle actually has, to name it in the hosts-only message.
+# Prefers a winws* file so an unrelated helper .exe does not hide the point.
+function Get-ZapretUnsupportedExe {
+    param([string]$Dir)
+
+    $found = New-Object System.Collections.Generic.List[string]
+    foreach ($sub in @('bin', '.')) {
+        $folder = $Dir
+        if ($sub -ne '.') { $folder = Join-Path $Dir $sub }
+        if (-not (Test-Path -LiteralPath $folder)) { continue }
+        foreach ($file in @(Get-ChildItem -LiteralPath $folder -Filter '*.exe' -File -ErrorAction SilentlyContinue)) {
+            if ($sub -eq '.') { $found.Add($file.Name) }
+            else { $found.Add("$sub\$($file.Name)") }
+        }
+    }
+    $winws = @($found | Where-Object { $_ -match '(?i)winws' })
+    if ($winws.Count -gt 0) { return $winws[0] }
+    if ($found.Count -gt 0) { return $found[0] }
+    return ''
 }
 
 # The zapret folder is never guessed: it is the folder this script lives in,
@@ -570,7 +652,8 @@ function Get-HttpsProbe {
         [string]$ResolveTo = '',
         [string]$HostName = 'media.discordapp.net',
         [int]$Port = 443,
-        [int]$TimeoutSec = 8
+        [int]$TimeoutSec = 8,
+        [string]$Path = '/'
     )
 
     if (-not (Test-Path -LiteralPath $curlPath)) { return @{ State = 'nocurl'; Http = ''; Exit = -1 } }
@@ -580,7 +663,7 @@ function Get-HttpsProbe {
     try {
         $curlArgs = @('-s', '-o', 'NUL', '-m', "$TimeoutSec", '-w', '%{http_code}')
         if ($ResolveTo) { $curlArgs += @('--resolve', "${HostName}:${Port}:$ResolveTo") }
-        $curlArgs += ("https://{0}:{1}/" -f $HostName, $Port)
+        $curlArgs += ("https://{0}:{1}{2}" -f $HostName, $Port, $Path)
 
         $lines = @(Invoke-CurlRaw -CurlArgs $curlArgs)
         $exit = $LASTEXITCODE
@@ -650,10 +733,38 @@ function Test-MediaAlive {
 # where the pins rotated, the fresh answer holds a working address that the
 # hardcoded range does not.
 function Get-DnsAddresses {
-    param([string[]]$Names = @('media.discordapp.net'), [int]$Max = 12)
+    param(
+        [string[]]$Names = @('media.discordapp.net'),
+        [int]$Max = 12,
+        # Ask DNS itself, ignoring the hosts file. Without this switch the answer
+        # includes pins written by an earlier run, which would make a second run
+        # "prove" its own pins instead of the real A records.
+        [switch]$DnsOnly
+    )
 
     $found = New-Object System.Collections.Generic.List[string]
+    $dnsCmd = $null
+    if ($DnsOnly) { $dnsCmd = Get-Command Resolve-DnsName -ErrorAction SilentlyContinue }
+
     foreach ($name in $Names) {
+        if ($dnsCmd) {
+            try {
+                $answers = @(Resolve-DnsName -Name $name -Type A -DnsOnly -NoHostsFile -QuickTimeout -ErrorAction Stop)
+                foreach ($answer in $answers) {
+                    if ([string]$answer.Type -ne 'A') { continue }
+                    $ip = [string]$answer.IPAddress
+                    if (-not $ip) { continue }
+                    if (-not $found.Contains($ip) -and $found.Count -lt $Max) { $found.Add($ip) }
+                }
+                # A successful query answers the question even when it is empty.
+                continue
+            }
+            catch {
+                # Fall through to the .NET resolver: an answer that may include
+                # hosts is still better than no evidence at all.
+            }
+        }
+
         try {
             foreach ($answer in [System.Net.Dns]::GetHostAddresses($name)) {
                 if ($answer.AddressFamily -ne [System.Net.Sockets.AddressFamily]::InterNetwork) { continue }
@@ -666,6 +777,399 @@ function Get-DnsAddresses {
         }
     }
     return @($found)
+}
+
+# Why did one address fail? The exit code is the only thing that separates
+# "nobody listens" from "the connection is dropped" from "TLS is killed", and
+# those are different problems for the person reading the log. The reason is
+# always spelled out - a bare "does not answer" hides the diagnosis.
+function Get-AddressProbe {
+    param(
+        [string]$Ip,
+        [string]$HostName = 'media.discordapp.net',
+        [int]$ConnectTimeoutSec = 3,
+        [int]$MaxTimeSec = 4
+    )
+
+    if (-not (Test-Path -LiteralPath $curlPath)) {
+        return [pscustomobject]@{
+            Ip = $Ip; State = 'nocurl'; Ok = $false; Http = ''; Time = 0
+            Exit = -1; Reason = 'curl.exe not found'
+        }
+    }
+
+    $saved = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $curlArgs = @(
+            '-s', '-o', 'NUL',
+            '--connect-timeout', "$ConnectTimeoutSec",
+            '-m', "$MaxTimeSec",
+            '--resolve', "${HostName}:443:$Ip",
+            '-w', '%{http_code} %{time_total} %{time_connect} %{time_appconnect}',
+            "https://$HostName/"
+        )
+        $lines = @(Invoke-CurlRaw -CurlArgs $curlArgs)
+        $exit = $LASTEXITCODE
+
+        $code = ''
+        $time = 0.0
+        $connect = 0.0
+        $appconnect = 0.0
+        if ($lines.Count -gt 0) {
+            $line = [string]$lines[-1]
+            if ($line -match '^(\d{3})\s+(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)$') {
+                $code = $Matches[1]
+                $time = [double]$Matches[2]
+                $connect = [double]$Matches[3]
+                $appconnect = [double]$Matches[4]
+            }
+            elseif ($line -match '^(\d{3})$') {
+                # A caller that only asked for the code still gives a verdict.
+                $code = $Matches[1]
+            }
+        }
+
+        $reason = 'curl exit ' + $exit
+        if ($exit -eq 0) {
+            if ($code -match '^[1-5]\d\d$') { $reason = "HTTP $code" }
+            else { $reason = 'no HTTP code' }
+        }
+        elseif ($exit -eq 5 -or $exit -eq 6) { $reason = 'DNS' }
+        elseif ($exit -eq 7) { $reason = 'refused' }
+        elseif ($exit -eq 28) {
+            if ($connect -le 0) { $reason = 'timeout (connect)' }
+            else { $reason = 'timeout' }
+        }
+        elseif (@(35, 51, 53, 54, 58, 59, 60, 64, 66, 77, 80, 82, 83, 90, 91) -contains $exit) {
+            $reason = 'TLS'
+        }
+        elseif ($exit -eq 56) { $reason = 'reset' }
+        elseif ($exit -eq 52) { $reason = 'empty reply' }
+        elseif ($exit -eq 55) { $reason = 'send failed' }
+
+        $ok = [bool]($exit -eq 0 -and $code -match '^[1-5]\d\d$')
+        return [pscustomobject]@{
+            Ip = $Ip
+            State = $(if ($ok) { 'ok' } else { 'fail' })
+            Ok = $ok
+            Http = $code
+            Time = $time
+            ConnectTime = $connect
+            Exit = $exit
+            Reason = $reason
+        }
+    }
+    catch {
+        return [pscustomobject]@{
+            Ip = $Ip; State = 'error'; Ok = $false; Http = ''; Time = 0
+            Exit = -1; Reason = 'probe error'
+        }
+    }
+    finally { $ErrorActionPreference = $saved }
+}
+
+# The "does this host answer normally?" check, done as evidence instead of one
+# sample: every A-address the system resolver returns is probed with its own
+# --resolve, connect timeout and total timeout. The verdict depends on the whole
+# set, not on the order DNS happened to return:
+#   working - all addresses answered; nothing to pin;
+#   partial - some answered; pin exactly those and name the rest;
+#   dead    - none answered; the caller falls back to alternative addresses;
+#   nodns   - the resolver returned no IPv4 address;
+#   nocurl  - curl.exe is missing, so nothing was probed.
+function Get-HostProbe {
+    param(
+        [string]$Name = 'media.discordapp.net',
+        [int]$ConnectTimeoutSec = 3,
+        [int]$MaxTimeSec = 4
+    )
+
+    $empty = @{
+        Name = $Name
+        Addresses = @()
+        Rows = @()
+        Answered = @()
+        Failed = @()
+        Total = 0
+        State = 'unknown'
+    }
+
+    if (-not (Test-Path -LiteralPath $curlPath)) {
+        $empty.State = 'nocurl'
+        return [pscustomobject]$empty
+    }
+
+    $addresses = @(Get-DnsAddresses -Names @($Name) -Max 12 -DnsOnly | Select-Object -Unique)
+    if ($addresses.Count -eq 0) {
+        $empty.State = 'nodns'
+        return [pscustomobject]$empty
+    }
+
+    $rows = @()
+    foreach ($ip in $addresses) {
+        $rows += Get-AddressProbe -Ip $ip -HostName $Name -ConnectTimeoutSec $ConnectTimeoutSec -MaxTimeSec $MaxTimeSec
+    }
+
+    $answered = @($rows | Where-Object { $_.Ok } | ForEach-Object { $_.Ip })
+    $failed   = @($rows | Where-Object { -not $_.Ok })
+
+    $state = 'dead'
+    if ($answered.Count -eq $rows.Count) { $state = 'working' }
+    elseif ($answered.Count -gt 0) { $state = 'partial' }
+
+    return [pscustomobject]@{
+        Name = $Name
+        Addresses = @($addresses)
+        Rows = @($rows)
+        Answered = @($answered)
+        Failed = @($failed)
+        Total = $rows.Count
+        State = $state
+    }
+}
+
+# The same question to Cloudflare over HTTPS (DoH). No new dependency: the curl
+# that the rest of the script already uses does the request, so an older Windows
+# without a DoH client still works. An empty answer means the query did not
+# happen (curl missing, DoH blocked, answer not JSON) - not "no such host".
+function Get-DohAddresses {
+    param([string]$Name = 'media.discordapp.net', [int]$TimeoutSec = 6)
+
+    if (-not (Test-Path -LiteralPath $curlPath)) { return @() }
+
+    $url = "https://1.1.1.1/dns-query?name=$Name&type=A"
+    $saved = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $lines = @(Invoke-CurlRaw -CurlArgs @(
+            '-s', '-m', "$TimeoutSec",
+            '-H', 'accept: application/dns-json',
+            $url))
+        $json = ($lines -join '')
+        if (-not $json) { return @() }
+
+        $data = $json | ConvertFrom-Json
+        $found = New-Object System.Collections.Generic.List[string]
+        foreach ($answer in @($data.Answer)) {
+            if (-not $answer) { continue }
+            if ([int]$answer.type -ne 1) { continue }
+            $ip = [string]$answer.data
+            if ($ip -and -not $found.Contains($ip)) { $found.Add($ip) }
+        }
+        return @($found)
+    }
+    catch { return @() }
+    finally { $ErrorActionPreference = $saved }
+}
+
+# System resolver vs DoH. A provider that poisons DNS gives different answers to
+# the same question; the world's answer (DoH) is the one the CDN itself sees.
+# Verdicts:
+#   match           - at least one address is the same, the resolver is honest;
+#   mismatch        - both answered, no address in common: DNS answers not that;
+#   system-empty    - the resolver returned no IPv4 address at all;
+#   doh-unavailable - DoH could not be asked (blocked or curl too old), no verdict;
+#   unknown         - neither side answered.
+function Get-DnsDiagnosis {
+    param([string]$Name = 'media.discordapp.net', [string[]]$Pinned = @())
+
+    $systemAll = @(Get-DnsAddresses -Names @($Name) -Max 12)
+    $system    = @($systemAll | Where-Object { $Pinned -notcontains $_ })
+    $doh       = @(Get-DohAddresses -Name $Name)
+
+    $verdict = 'unknown'
+    if ($system.Count -eq 0 -and $Pinned.Count -gt 0) {
+        # Everything the resolver returns is this fix's own pin. That is not a
+        # poisoned resolver, so it must not be reported as one.
+        $verdict = 'pinned'
+    }
+    elseif ($system.Count -eq 0 -and $doh.Count -eq 0) {
+        $verdict = 'unknown'
+    }
+    elseif ($system.Count -eq 0) {
+        $verdict = 'system-empty'
+    }
+    elseif ($doh.Count -eq 0) {
+        $verdict = 'doh-unavailable'
+    }
+    elseif (@($system | Where-Object { $doh -contains $_ }).Count -gt 0) {
+        $verdict = 'match'
+    }
+    else {
+        $verdict = 'mismatch'
+    }
+
+    return [pscustomobject]@{
+        Name    = $Name
+        System  = @($system)
+        SystemAll = @($systemAll)
+        Pinned  = @($Pinned)
+        Doh     = @($doh)
+        Verdict = $verdict
+    }
+}
+
+# AAAA records for the media hosts, and whether one of them accepts TCP 443.
+# Nothing is disabled or bypassed: a v6 record that does not answer is exactly
+# what makes a client try v6 first and wait for a timeout.
+function Get-Ipv6Diagnosis {
+    param([string[]]$Names = @('media.discordapp.net'), [int]$Max = 6)
+
+    $found = New-Object System.Collections.Generic.List[string]
+    foreach ($name in $Names) {
+        try {
+            foreach ($answer in [System.Net.Dns]::GetHostAddresses($name)) {
+                if ($answer.AddressFamily -ne [System.Net.Sockets.AddressFamily]::InterNetworkV6) { continue }
+                $ip = $answer.IPAddressToString
+                if ($ip -match '^fe80:') { continue }
+                if (-not $found.Contains($ip) -and $found.Count -lt $Max) { $found.Add($ip) }
+            }
+        }
+        catch {
+            # No AAAA is a normal answer on IPv4-only networks.
+        }
+    }
+
+    $answers = $false
+    foreach ($ip in $found) {
+        $plain = $ip -replace '%.*$', ''
+        if (Test-TcpPort -Address $plain -Port 443 -TimeoutMs 4000) {
+            $answers = $true
+            break
+        }
+    }
+
+    return [pscustomobject]@{
+        Present   = ($found.Count -gt 0)
+        Answers   = $answers
+        Addresses = @($found)
+    }
+}
+
+# A WinINET proxy is invisible to the probes above (curl and .NET do not always
+# honour it), but Discord and its updater do. Read it only to name it.
+function Get-SystemProxy {
+    try {
+        $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
+        $settings = Get-ItemProperty -Path $key -ErrorAction Stop
+        if ($settings.ProxyEnable -eq 1 -and $settings.ProxyServer) {
+            return [string]$settings.ProxyServer
+        }
+    }
+    catch { }
+    return ''
+}
+
+# One snapshot for the report at the end. It is taken after the bypass stage and
+# before hosts is rewritten, so the system answer is not just the pins this very
+# run is about to write.
+function Get-Diagnostics {
+    param([string[]]$Names = @('media.discordapp.net'), [string[]]$Pinned = @())
+
+    $dnsName = 'media.discordapp.net'
+    if ($Names -and $Names.Count -gt 0) { $dnsName = $Names[0] }
+
+    return [pscustomobject]@{
+        Dns         = Get-DnsDiagnosis -Name $dnsName -Pinned $Pinned
+        Ipv6        = Get-Ipv6Diagnosis -Names $Names
+        Proxy       = Get-SystemProxy
+        Interceptor = Get-TlsInterceptor
+    }
+}
+
+# The diagnostics block is the same in a successful run and in a failed one:
+# "what was found" must not depend on whether the fix happened to work.
+function Write-Diagnostics {
+    param($Diag, [string]$VpnState = '')
+
+    if (-not $Diag) { return }
+
+    Write-Step ''
+    Write-Step '--- diagnostics ---' 'Cyan'
+
+    $dns = $Diag.Dns
+    if ($dns.Verdict -eq 'match') {
+        Write-Step ("  DNS:    system and DoH agree ({0})." -f (($dns.System | Select-Object -First 4) -join ', ')) 'Green'
+    }
+    elseif ($dns.Verdict -eq 'pinned') {
+        Write-Step ("  DNS:    system answers this fix's own pin ({0}); DoH says {1}." -f
+            (($dns.Pinned | Select-Object -First 4) -join ', '),
+            (($dns.Doh | Select-Object -First 4) -join ', ')) 'Gray'
+    }
+    elseif ($dns.Verdict -eq 'mismatch') {
+        Write-Step ("  DNS:    system answers {0}; DoH answers {1}." -f
+            (($dns.System | Select-Object -First 4) -join ', '),
+            (($dns.Doh | Select-Object -First 4) -join ', ')) 'Red'
+        Write-Step '          DNS answers not what the world sees - a poisoned resolver can break Discord.' 'Yellow'
+    }
+    elseif ($dns.Verdict -eq 'system-empty') {
+        Write-Step '  DNS:    the system resolver returned no address for media.discordapp.net.' 'Yellow'
+    }
+    elseif ($dns.Verdict -eq 'doh-unavailable') {
+        Write-Step ("  DNS:    DoH check unavailable; system answer: {0}." -f (($dns.System | Select-Object -First 4) -join ', ')) 'Gray'
+    }
+    else {
+        Write-Step '  DNS:    neither the system resolver nor DoH returned an answer.' 'Yellow'
+    }
+
+    $v6 = $Diag.Ipv6
+    if (-not $v6.Present) {
+        Write-Step '  IPv6:   no AAAA record - not a factor here.' 'Green'
+    }
+    elseif ($v6.Answers) {
+        Write-Step ("  IPv6:   AAAA present ({0}) and port 443 answers." -f (($v6.Addresses | Select-Object -First 3) -join ', ')) 'Green'
+    }
+    else {
+        Write-Step ("  IPv6:   AAAA present ({0}) but port 443 does not answer." -f (($v6.Addresses | Select-Object -First 3) -join ', ')) 'Yellow'
+        Write-Step '          Discord may try IPv6 first and wait for a timeout.' 'Yellow'
+    }
+
+    $proxy = 'none'
+    if ($Diag.Proxy) { $proxy = $Diag.Proxy }
+    if (-not $VpnState) { $VpnState = 'none' }
+    Write-Step ("  VPN/proxy: {0}; system proxy: {1}." -f $VpnState, $proxy) 'Gray'
+
+    if ($Diag.Interceptor) {
+        Write-Step ("  TLS:    re-signed by {0} ({1}) - a local HTTPS inspector." -f $Diag.Interceptor.Issuer, $Diag.Interceptor.Host) 'Yellow'
+    }
+    else {
+        Write-Step '  TLS:    no local HTTPS interception seen.' 'Gray'
+    }
+}
+
+# The closing block: what was found, what happened to hosts, what is still
+# broken and the one next step. Deliberately short - a person reads this while
+# Discord is open, not a log.
+function Write-Summary {
+    param(
+        $Diag,
+        [string]$VpnState = '',
+        [string]$HostsState = 'unchanged',
+        [string]$StillBroken = '',
+        [string]$NextStep = ''
+    )
+
+    Write-Step ''
+    Write-Step '--- summary ---' 'Cyan'
+
+    $found = @()
+    if ($Diag) {
+        if ($Diag.Dns.Verdict -eq 'mismatch') { $found += 'DNS answers differ from DoH' }
+        if ($Diag.Ipv6.Present -and -not $Diag.Ipv6.Answers) { $found += 'IPv6 is present but does not answer' }
+        if ($Diag.Proxy) { $found += "a system proxy is set ($($Diag.Proxy))" }
+        if ($Diag.Interceptor) { $found += "HTTPS is re-signed by $($Diag.Interceptor.Issuer)" }
+    }
+    if ($VpnState -and $VpnState -ne 'none') { $found += "VPN: $VpnState" }
+    if ($found.Count -eq 0) { $found = @('no DNS, IPv6, proxy or TLS problem on this machine') }
+    Write-Step ("  Found:        {0}." -f ($found -join '; ')) 'Gray'
+    Write-Step ("  hosts:        {0}." -f $HostsState) 'Gray'
+    if (-not $StillBroken) { $StillBroken = 'nothing known' }
+    Write-Step ("  Still broken: {0}." -f $StillBroken) 'Gray'
+    if (-not $NextStep) {
+        $NextStep = 'open Discord; if images are still broken, close it completely and reopen it'
+    }
+    Write-Step ("  Next step:    {0}." -f $NextStep) 'Cyan'
 }
 
 # Control probe: does Discord work at all through the current bypass?
@@ -799,6 +1303,28 @@ function Test-PinBlock {
         }
     }
     return $true
+}
+
+# Addresses the old pin block already gives this host. A host that answers
+# normally keeps its existing pin: rewriting the block for another host must not
+# silently unpin a host that was working through it.
+function Get-PinnedAddressesForHost {
+    param([string]$Text, [string]$Name)
+
+    $found = New-Object System.Collections.Generic.List[string]
+    if (-not $Text) { return @() }
+    $inBlock = $false
+    foreach ($line in ($Text -split "`r?`n")) {
+        if ($line.Trim() -eq $pinStart) { $inBlock = $true; continue }
+        if ($line.Trim() -eq $pinEnd) { $inBlock = $false; continue }
+        if (-not $inBlock) { continue }
+        if ($line -match '^\s*(\d{1,3}(?:\.\d{1,3}){3})\s+(\S+)') {
+            if ($Matches[2] -ieq $Name -and -not $found.Contains($Matches[1])) {
+                $found.Add($Matches[1])
+            }
+        }
+    }
+    return @($found)
 }
 
 # Probes candidate addresses and keeps the ones that answer. The whole list goes
@@ -1135,78 +1661,108 @@ if (-not $NoZapret) {
     Write-Step 'One-time fix: this file starts zapret, not Discord. Later, open Discord as usual.' 'DarkGray'
     $zapretHome = Find-ZapretDir -Path $ZapretDir
     if (-not $zapretHome) {
-        if ($ZapretDir) {
+        $candidateDir = $ZapretDir
+        if (-not $candidateDir) { $candidateDir = $scriptDir }
+        $hasCandidate = [bool]($candidateDir -and (Test-Path -LiteralPath $candidateDir))
+
+        if ($ZapretDir -and -not $hasCandidate) {
             Write-Step ("No zapret folder at: {0}" -f $ZapretDir) 'Yellow'
-            Write-Step 'It must contain bin\winws.exe, winws.exe or service.bat.' 'Yellow'
+            Write-Step 'It must contain bin\winws2.exe, bin\winws.exe, winws2.exe, winws.exe, service.bat or general*.bat.' 'Yellow'
+            Write-Step 'Continuing without zapret: only the address list will be checked.' 'Yellow'
+        }
+        elseif ($ZapretDir) {
+            Write-Step ("No zapret bundle in: {0}" -f $ZapretDir) 'Yellow'
+            Write-Step 'It must contain bin\winws2.exe, bin\winws.exe, winws2.exe, winws.exe, service.bat or general*.bat.' 'Yellow'
+            Write-Step 'Continuing without zapret: only the address list will be checked.' 'Yellow'
         }
         else {
             Write-Step ("No zapret folder next to this file: {0}" -f $scriptDir) 'Yellow'
             Write-Step 'Copy the three files into your zapret folder, or point the script at it:' 'Yellow'
-            Write-Step '-ZapretDir "D:\zapret" (the folder with bin\winws.exe).' 'Yellow'
+            Write-Step '-ZapretDir "D:\zapret" (the folder with general.bat and bin\winws2.exe or bin\winws.exe).' 'Yellow'
+            Write-Step 'Continuing without zapret: only the address list will be checked.' 'Yellow'
         }
-        Write-Step 'Continuing without zapret: only the address list will be checked.' 'Yellow'
     }
     else {
         Write-Step "zapret folder: $zapretHome" 'DarkGray'
+        $knownExe = Get-ZapretExePath -Dir $zapretHome
+        $hasServiceBat = Test-Path -LiteralPath (Join-Path $zapretHome 'service.bat')
 
-        $configs = @(Get-ZapretConfigs -Dir $zapretHome)
-        $defaultConfig = Resolve-ZapretConfig -Dir $zapretHome -Name ''
-
-        # The last config the user picked becomes the default on the next run.
-        $lastChoice = Get-LastChoice
-        if ($lastChoice) {
-            $lastPath = Join-Path $zapretHome $lastChoice
-            if (Test-Path -LiteralPath $lastPath) { $defaultConfig = (Resolve-Path -LiteralPath $lastPath).Path }
-        }
-
-        if ($ShowConfigs) {
-            Write-Step ''
-            Write-Step 'Configs found:' 'Gray'
-            if ($configs.Count -eq 0) { Write-Step '  (none)' 'Yellow' }
-            Show-ConfigList -Configs $configs -Default $defaultConfig
-            Write-Step ''
-            Write-Step 'Run the script without arguments to pick one interactively,' 'Gray'
-            Write-Step 'or pass -Config "name.bat".' 'Gray'
-            return
-        }
-
-        if ($configs.Count -eq 0) {
-            Write-Step 'No config (.bat) found in the zapret folder.' 'Yellow'
-            Write-Step 'Continuing without starting zapret.' 'Yellow'
-        }
-        elseif ($Config) {
-            $zapretConfig = Resolve-ZapretConfig -Dir $zapretHome -Name $Config
-            if (-not $zapretConfig) {
-                Write-Step "Config not found: $Config" 'Red'
-                Write-Step 'Run with -ShowConfigs to see what is available.' 'Yellow'
-                exit 1
-            }
-        }
-        else {
-            # Automatic by default: no menu, no questions, the script starts the
-            # remembered config and switches on its own if that one fails.
-            # -Prompt brings the interactive picker back.
-            $interactive = [bool]$Prompt
-
-            if ($interactive) {
-                $picked = Select-ZapretConfig -Configs $configs -Default $defaultConfig
-                if ($null -eq $picked) {
-                    Write-Step ''
-                    Write-Step 'Cancelled - nothing was changed.' 'Yellow'
-                    exit 0
-                }
-                $zapretConfig = $picked
+        if (-not $knownExe -and -not $hasServiceBat) {
+            # The folder is a bundle but its core is not one this script knows.
+            # The launch itself goes through the bundle's own .bat, so this is not
+            # a reason to stop: fix hosts and leave the bypass alone.
+            $foundExe = Get-ZapretUnsupportedExe -Dir $zapretHome
+            Write-Step ("This looks like a zapret folder, but no supported bypass binary was found: {0}" -f $zapretHome) 'Yellow'
+            if ($foundExe) {
+                Write-Step ("Executable found: {0}" -f $foundExe) 'Yellow'
             }
             else {
-                $zapretConfig = $defaultConfig
+                Write-Step 'No .exe was found in bin\ or in the folder root.' 'Yellow'
             }
+            Write-Step 'Known binaries: bin\winws2.exe (zapret 2.0.0), winws2.exe, bin\winws.exe, winws.exe.' 'Gray'
+            Write-Step 'Continuing in hosts-only mode: the bypass is not started, stopped or restarted.' 'Yellow'
+            Write-Step 'If it is already running, leave it as it is - this file will not touch it.' 'Yellow'
         }
+        else {
+            $configs = @(Get-ZapretConfigs -Dir $zapretHome)
+            $defaultConfig = Resolve-ZapretConfig -Dir $zapretHome -Name ''
 
-        if ($zapretConfig) {
-            Write-Step ("Config: {0}" -f (Split-Path -Leaf $zapretConfig)) 'Gray'
-            # In automatic mode the choice is remembered only after it is proven
-            # to work, below; a manual pick from the menu is remembered here.
-            if ($interactive -and -not $DryRun) { Save-Choice (Split-Path -Leaf $zapretConfig) }
+            # The last config the user picked becomes the default on the next run.
+            $lastChoice = Get-LastChoice
+            if ($lastChoice) {
+                $lastPath = Join-Path $zapretHome $lastChoice
+                if (Test-Path -LiteralPath $lastPath) { $defaultConfig = (Resolve-Path -LiteralPath $lastPath).Path }
+            }
+
+            if ($ShowConfigs) {
+                Write-Step ''
+                Write-Step 'Configs found:' 'Gray'
+                if ($configs.Count -eq 0) { Write-Step '  (none)' 'Yellow' }
+                Show-ConfigList -Configs $configs -Default $defaultConfig
+                Write-Step ''
+                Write-Step 'Run the script without arguments to pick one interactively,' 'Gray'
+                Write-Step 'or pass -Config "name.bat".' 'Gray'
+                return
+            }
+
+            if ($configs.Count -eq 0) {
+                Write-Step 'No config (.bat) found in the zapret folder.' 'Yellow'
+                Write-Step 'Continuing without starting zapret.' 'Yellow'
+            }
+            elseif ($Config) {
+                $zapretConfig = Resolve-ZapretConfig -Dir $zapretHome -Name $Config
+                if (-not $zapretConfig) {
+                    Write-Step "Config not found: $Config" 'Red'
+                    Write-Step 'Run with -ShowConfigs to see what is available.' 'Yellow'
+                    exit 1
+                }
+            }
+            else {
+                # Automatic by default: no menu, no questions, the script starts the
+                # remembered config and switches on its own if that one fails.
+                # -Prompt brings the interactive picker back.
+                $interactive = [bool]$Prompt
+
+                if ($interactive) {
+                    $picked = Select-ZapretConfig -Configs $configs -Default $defaultConfig
+                    if ($null -eq $picked) {
+                        Write-Step ''
+                        Write-Step 'Cancelled - nothing was changed.' 'Yellow'
+                        exit 0
+                    }
+                    $zapretConfig = $picked
+                }
+                else {
+                    $zapretConfig = $defaultConfig
+                }
+            }
+
+            if ($zapretConfig) {
+                Write-Step ("Config: {0}" -f (Split-Path -Leaf $zapretConfig)) 'Gray'
+                # In automatic mode the choice is remembered only after it is proven
+                # to work, below; a manual pick from the menu is remembered here.
+                if ($interactive -and -not $DryRun) { Save-Choice (Split-Path -Leaf $zapretConfig) }
+            }
         }
     }
 }
@@ -1225,8 +1781,26 @@ $sweepReported = $false
 if ($zapretConfig) {
     $seed = @($preferred | Select-Object -First 4)
 
-    if ($DryRun) {
-        Write-Step ("Dry run: would start {0} and probe through it." -f (Split-Path -Leaf $zapretConfig)) 'DarkGray'
+    if ($NoLaunch) {
+        # Hosts-only mode with respect to zapret: never start, stop or replace
+        # it. A bypass that is already up is left exactly as it is.
+        if (Test-Winws) {
+            $runningNames = @(Get-ZapretRunningProcess | Select-Object -ExpandProperty ProcessName -Unique) -join ', '
+            Write-Step ("zapret is already running ({0}) - -NoLaunch leaves it untouched." -f $runningNames) 'DarkGray'
+            $bypassUp = $true
+        }
+        else {
+            Write-Step 'zapret launch is disabled by -NoLaunch - continuing with hosts only.' 'Yellow'
+        }
+    }
+    elseif ($DryRun) {
+        if ((Test-Winws) -and -not $RestartZapret) {
+            $runningNames = @(Get-ZapretRunningProcess | Select-Object -ExpandProperty ProcessName -Unique) -join ', '
+            Write-Step ("Dry run: zapret is already running ({0}) - no config would be started." -f $runningNames) 'DarkGray'
+        }
+        else {
+            Write-Step ("Dry run: would start {0} and probe through it." -f (Split-Path -Leaf $zapretConfig)) 'DarkGray'
+        }
         $bypassUp = $true
     }
     else {
@@ -1254,7 +1828,9 @@ if ($zapretConfig) {
         if (-not $healthy) {
             $serviceMode = Test-ZapretService
             if ($serviceMode) {
-                Write-Step 'zapret is installed as a Windows service - the script will not restart it.' 'Yellow'
+                $serviceNames = @(Get-ZapretRunningProcess | Select-Object -ExpandProperty ProcessName -Unique) -join ', '
+                if (-not $serviceNames) { $serviceNames = 'zapret' }
+                Write-Step ("zapret ({0}) is installed as a Windows service - the script will not restart it." -f $serviceNames) 'Yellow'
                 Write-Step 'Restart that service yourself if you want another config.' 'Yellow'
             }
             else {
@@ -1345,24 +1921,120 @@ if ($zapretConfig) {
 # reason to touch the client - there is nothing to reconnect to.
 $bypassChanged = [bool]($lastStarted -and $bypassUp)
 
+# Diagnostics for the final report. Taken here, before hosts is touched, so the
+# resolver answer is not just this run's own pins.
+$vpnState = 'none'
+if ($vpnDefault) { $vpnState = "$vpnNames (carries the default route)" }
+elseif ($vpnAdapters.Count -gt 0) { $vpnState = "$vpnNames (adapter up, not the default route)" }
+$pinsNow = @()
+try {
+    $pinsNow = @(Get-PinnedAddressesForHost -Text (Get-HostsText -Path $HostsFile).Text -Name 'media.discordapp.net')
+}
+catch { $pinsNow = @() }
+$diag = Get-Diagnostics -Names $Hosts -Pinned $pinsNow
+
 # ---------- do the pinned addresses still work? ----------
 # The bypass is already up, so this is what Discord will actually see. It only
 # decides whether hosts has to be rewritten; the file is used to start the
 # bypass every day, so a healthy check must never stop it from doing that.
+# Every host gets its own decision: a working host is not pinned, a broken one is
+# pinned only when an alternative address actually answers for that host.
 $needFix = $true
+$hostsState = 'unchanged'
+$hostsChanged = $false
+$stillBroken = ''
+$hostPlan = New-Object System.Collections.Generic.List[object]
+$deadHosts = @()
+$partialHosts = @()
+$stalePins = $false
 if ($isSystemFile -and -not $Force) {
-    $dead = @()
+    $currentHosts = Get-HostsText -Path $HostsFile
     foreach ($name in $Hosts) {
-        $ok = (Test-MediaEndpoint -HostName $name -TimeoutSec 8) -eq 'ok'
-        if (-not $ok) { $ok = (Test-MediaEndpoint -HostName $name -TimeoutSec 10) -eq 'ok' }
-        if (-not $ok) { $dead += $name }
+        # Evidence, not one sample: every A-address gets its own --resolve, its
+        # own connect timeout and its own total timeout. The verdict is "all /
+        # some / none", so a DNS order change cannot flip it.
+        $probe = Get-HostProbe -Name $name -ConnectTimeoutSec 3 -MaxTimeSec 4
+
+        if ($probe.Total -gt 0) {
+            Write-Step ("  {0}: {1} A-address(es) from DNS (hosts ignored)" -f $name, $probe.Total) 'Gray'
+            foreach ($row in $probe.Rows) {
+                $codeText = '---'
+                if ($row.Http) { $codeText = [string]$row.Http }
+                $rowColor = 'Yellow'
+                if ($row.Ok) { $rowColor = 'Green' }
+                Write-Step ("    {0}  code={1}  {2:N3}s  {3}" -f $row.Ip, $codeText, $row.Time, $row.Reason) $rowColor
+            }
+            $sumColor = 'Yellow'
+            if ($probe.State -eq 'working') { $sumColor = 'Green' }
+            Write-Step ("  {0}: {1} of {2} answered" -f $name, @($probe.Answered).Count, $probe.Total) $sumColor
+        }
+        elseif ($probe.State -eq 'nodns') {
+            Write-Step ("  {0}: DNS returned no IPv4 address" -f $name) 'Yellow'
+        }
+        elseif ($probe.State -eq 'nocurl') {
+            Write-Step ("  {0}: curl.exe is missing, so its addresses could not be checked" -f $name) 'Yellow'
+        }
+
+        if ($probe.State -eq 'working') {
+            $old = @(Get-PinnedAddressesForHost -Text $currentHosts.Text -Name $name)
+            # A pin is only kept when the address it names is one of the addresses
+            # that just answered. A stale pin (a dead test address, an address that
+            # rotated away) is the very thing that breaks the name, so it is
+            # dropped even though the host itself is healthy.
+            $keep = @($old | Sort-Object { [version]$_ })
+            $dropped = @()
+            if ($probe.Answered.Count -gt 0) {
+                $keep = @($old | Where-Object { $probe.Answered -contains $_ } | Sort-Object { [version]$_ })
+                $dropped = @($old | Where-Object { $probe.Answered -notcontains $_ })
+            }
+            if ($dropped.Count -gt 0) {
+                $stalePins = $true
+                Write-Step ("  {0}: all answered - dropping {1} stale pin(s): {2}" -f
+                    $name, $dropped.Count, ($dropped -join ', ')) 'Yellow'
+            }
+            $hostPlan.Add([pscustomobject]@{ Name = $name; State = 'working'; Addresses = $keep; Failed = @() })
+            if ($keep.Count -gt 0 -and $dropped.Count -eq 0) {
+                Write-Step ("  {0}: all answered - keeping its existing {1} pin(s)" -f $name, $keep.Count) 'Green'
+            }
+            elseif ($keep.Count -eq 0) {
+                if ($probe.Total -gt 0) {
+                    Write-Step ("  {0}: all {1} answered - not pinned" -f $name, $probe.Total) 'Green'
+                }
+                else {
+                    Write-Step ("  {0}: answers normally - not pinned" -f $name) 'Green'
+                }
+            }
+        }
+        elseif ($probe.State -eq 'partial') {
+            $failedIps = @($probe.Failed | ForEach-Object { $_.Ip })
+            $hostPlan.Add([pscustomobject]@{
+                Name = $name
+                State = 'partial'
+                Addresses = @($probe.Answered | Sort-Object { [version]$_ })
+                Failed = @($probe.Failed)
+            })
+            $partialHosts += $name
+            Write-Step ("  {0}: pinning {1} answered address(es); not answering: {2}" -f
+                $name, @($probe.Answered).Count, ($failedIps -join ', ')) 'Green'
+        }
+        else {
+            $deadHosts += $name
+            $hostPlan.Add([pscustomobject]@{ Name = $name; State = 'dead'; Addresses = @(); Failed = @($probe.Failed) })
+            Write-Step ("  {0}: 0 of {1} answered - checking other addresses" -f $name, $probe.Total) 'Yellow'
+        }
     }
 
-    if ($dead.Count -eq 0) {
+    if ($deadHosts.Count -eq 0 -and $partialHosts.Count -eq 0 -and -not $stalePins) {
         $needFix = $false
     }
-    else {
-        Write-Step ("Not answering right now: {0} - checking other addresses." -f ($dead -join ', ')) 'Yellow'
+    elseif ($deadHosts.Count -gt 0) {
+        Write-Step ("Not answering at all: {0} - checking other addresses." -f ($deadHosts -join ', ')) 'Yellow'
+    }
+}
+else {
+    # No system hosts check (a test file or -Force): decide from the probe only.
+    foreach ($name in $Hosts) {
+        $hostPlan.Add([pscustomobject]@{ Name = $name; State = 'unchecked'; Addresses = @() })
     }
 }
 
@@ -1370,28 +2042,42 @@ if ($isSystemFile -and -not $Force) {
 if ($needFix) {
 
     # ----- find addresses that answer -----
-    Write-Step ''
-    Write-Step 'Probing Cloudflare addresses for the Discord CDN...' 'Gray'
-
-    $candidates = @($ExtraIPs) + @($preferred) + @(Get-DnsAddresses -Names @('media.discordapp.net'))
-    $candidates += foreach ($last in 232, 233) {
-        foreach ($n in 128..141) { "162.159.$n.$last" }
-    }
-    $candidates = @($candidates | Where-Object { $_ } | Select-Object -Unique)
-
-    $alive = @(Get-AliveAddresses -Candidates $candidates -HostName 'media.discordapp.net' -TimeoutSec 6)
-
-    if ($alive.Count -eq 0 -and (Test-Path -LiteralPath $curlPath)) {
-        # A short timeout and a thin line look identical from here, so the first
-        # dozen get a second chance with twice the wait before the range is
-        # declared dead.
+    # Only a host that answered on none of its own addresses needs the range
+    # searched. A "some answered" host is pinned to the addresses that answered;
+    # a healthy host needs nothing. Skipping the sweep here also keeps the
+    # verdict stable: two runs do the same work.
+    $alive = @()
+    $searchDone = $false
+    if ($deadHosts.Count -gt 0 -or -not $isSystemFile -or $Force) {
+        $searchDone = $true
         Write-Step ''
-        Write-Step 'Nothing yet - trying again with a longer wait (slow connections need it).' 'Gray'
-        $retry = @($candidates | Select-Object -First 12)
-        $alive = @(Get-AliveAddresses -Candidates $retry -HostName 'media.discordapp.net' -TimeoutSec 12 -Wanted 4)
+        Write-Step 'Probing Cloudflare addresses for the Discord CDN...' 'Gray'
+
+        $probeHost = 'media.discordapp.net'
+        if ($deadHosts.Count -gt 0 -and $deadHosts -notcontains $probeHost) {
+            $probeHost = $deadHosts[0]
+        }
+
+        $candidates = @($ExtraIPs) + @($preferred) + @(Get-DnsAddresses -Names @($probeHost))
+        $candidates += foreach ($last in 232, 233) {
+            foreach ($n in 128..141) { "162.159.$n.$last" }
+        }
+        $candidates = @($candidates | Where-Object { $_ } | Select-Object -Unique)
+
+        $alive = @(Get-AliveAddresses -Candidates $candidates -HostName $probeHost -TimeoutSec 6)
+
+        if ($alive.Count -eq 0 -and (Test-Path -LiteralPath $curlPath)) {
+            # A short timeout and a thin line look identical from here, so the first
+            # dozen get a second chance with twice the wait before the range is
+            # declared dead.
+            Write-Step ''
+            Write-Step 'Nothing yet - trying again with a longer wait (slow connections need it).' 'Gray'
+            $retry = @($candidates | Select-Object -First 12)
+            $alive = @(Get-AliveAddresses -Candidates $retry -HostName $probeHost -TimeoutSec 12 -Wanted 4)
+        }
     }
 
-    if ($alive.Count -eq 0 -and (Test-Path -LiteralPath $curlPath)) {
+    if ($searchDone -and $alive.Count -eq 0 -and (Test-Path -LiteralPath $curlPath)) {
         # Tell the two failures apart instead of blaming the whole Cloudflare range.
         $reason = Get-BlockDiagnosis -Addresses @($candidates | Select-Object -First 3)
         $tcpTarget = ''
@@ -1404,10 +2090,17 @@ if ($needFix) {
 
         Write-Step ''
         Write-Step 'No address answered.' 'Red'
+        foreach ($entry in $hostPlan) {
+            if ($entry.State -eq 'dead') {
+                Write-Step ("  {0}: no answer normally and no alternative address answered - not pinned" -f $entry.Name) 'Yellow'
+            }
+        }
 
+        $summaryNext = 'start the current zapret build with its own general.bat; if images still fail, use split tunneling or a proxy for Discord - do not sweep configs at random'
         if ($continueWithVpn) {
             # Every probe went through a tunnel, so the verdicts below would be a
             # lie: the tunnel itself produces exactly these results.
+            $summaryNext = 'compare on a direct connection with the VPN off; if media still fail, try another VPN server or another VPN - do not sweep configs at random'
             Write-Step 'The probes ran through the tunnel, so they cannot tell you what your provider blocks.' 'Yellow'
             Write-Step ''
             Write-Step 'What this means:' 'Cyan'
@@ -1425,6 +2118,7 @@ if ($needFix) {
             $ports = Get-PortVerdict -Addresses @($candidates | Select-Object -First 3)
 
             if ($ports.Kind -eq 'port') {
+                $summaryNext = 'set up the local redirect to that port (or a proxy) - another zapret config cannot open a blocked port'
                 Write-Step ("Port {0} answers for {1}, but port 443 does not." -f $ports.Port, $ports.Ip) 'Green'
                 Write-Step 'So the block is on the port, not on the address or on the name.' 'Yellow'
                 Write-Step ''
@@ -1433,12 +2127,14 @@ if ($needFix) {
                 Write-Step 'fix deliberately installs nothing like that. Meanwhile: a proxy or a tunnel.' 'Cyan'
             }
             elseif ($ports.Kind -eq 'tls') {
+                $summaryNext = 'try another zapret config or a tunnel/proxy for Discord; changing the address or the port cannot fix a block by name'
                 Write-Step 'Port 443 accepts TCP, but the TLS handshake is killed.' 'Yellow'
                 Write-Step 'That is a block by name: another port or another address cannot help.' 'Yellow'
                 Write-Step ''
                 Write-Step 'What actually works: another zapret config, or a tunnel/proxy for Discord.' 'Cyan'
             }
             elseif ($ports.Kind -eq 'refused') {
+                $summaryNext = 'allow curl.exe and PowerShell in the firewall and check the antivirus log, then run this file again'
                 Write-Step 'The machine refused the connection itself - this is not your provider.' 'Yellow'
                 Write-Step 'A local firewall or an antivirus is blocking curl.exe or the port.' 'Yellow'
                 Write-Step ''
@@ -1446,6 +2142,7 @@ if ($needFix) {
                 Write-Step 'the antivirus log, then run this file again.' 'Cyan'
             }
             else {
+                $summaryNext = 'use split tunneling or a proxy for Discord; a VPN for the whole PC is the blunt version - do not sweep configs at random'
                 Write-Step 'None of them accepted a connection at all. Something on the network drops' 'Yellow'
                 Write-Step 'these addresses (or slows them to a standstill), so another address cannot help.' 'Yellow'
                 Write-Step ''
@@ -1467,6 +2164,7 @@ if ($needFix) {
             Write-Step ('Details: TCP 443 does not connect to {0}.' -f (($candidates | Select-Object -First 3) -join ', ')) 'DarkGray'
         }
         else {
+            $summaryNext = 'try another zapret config (-ShowConfigs), then a split tunnel or a proxy for Discord'
             if ($controlState -eq 'ok') {
                 Write-Step 'Discord itself loads through the bypass, but every connection to' 'Yellow'
                 Write-Step 'media.discordapp.net is cut off. The block is on the media hosts by name,' 'Yellow'
@@ -1517,10 +2215,15 @@ if ($needFix) {
         if ($lastStarted -and -not $bypassUp) {
             Write-Step ("Last started config: {0}. If other sites got slower, start your usual one." -f (Split-Path -Leaf $lastStarted)) 'Gray'
         }
+        Write-Diagnostics -Diag $diag -VpnState $vpnState
+        Write-Summary -Diag $diag -VpnState $vpnState `
+            -HostsState 'unchanged - no dead address was pinned' `
+            -StillBroken 'the Discord media hosts are still blocked' `
+            -NextStep $summaryNext
         exit 2
     }
 
-    if ($alive.Count -eq 0) {
+    if ($searchDone -and $alive.Count -eq 0) {
         # Only reachable when curl.exe is missing: with curl present the branch
         # above already explained the failure and stopped.
         Write-Step ''
@@ -1531,6 +2234,11 @@ if ($needFix) {
             Write-Step ''
             Write-Step 'hosts was left unchanged - nothing is pinned without a check.' 'Yellow'
             Write-Step 'Update Windows, or run this file again with -Force to pin a known-good list.' 'Cyan'
+            Write-Diagnostics -Diag $diag -VpnState $vpnState
+            Write-Summary -Diag $diag -VpnState $vpnState `
+                -HostsState 'unchanged - nothing is pinned without a check' `
+                -StillBroken 'nothing could be checked because curl.exe is missing' `
+                -NextStep 'restore curl.exe (it ships with Windows 10 1803+), then run this file again'
             exit 2
         }
 
@@ -1539,27 +2247,96 @@ if ($needFix) {
         Write-Step ("  {0}" -f ($alive -join ', ')) 'Gray'
     }
 
-    Write-Step ''
-    Write-Step ("Using these addresses: {0}" -f ($alive -join ', ')) 'Green'
+    # ----- per-host decision: pin only a host that needs it -----
+    $pinPlan = @{}
+    $pinnedNames = @()
+    foreach ($entry in $hostPlan) {
+        if ($entry.State -eq 'working') {
+            if (@($entry.Addresses).Count -gt 0) {
+                $pinPlan[$entry.Name] = @($entry.Addresses)
+                $pinnedNames += $entry.Name
+            }
+            continue
+        }
+
+        $matched = @()
+        if ($entry.State -eq 'partial') {
+            # The per-address probe already answered this: pin exactly the
+            # addresses that answered and leave the silent ones alone.
+            $matched = @($entry.Addresses)
+        }
+        elseif ($entry.State -eq 'dead') {
+            foreach ($ip in $alive) {
+                if ((Test-MediaEndpoint -ResolveTo $ip -HostName $entry.Name -TimeoutSec 8) -eq 'ok') {
+                    $matched += $ip
+                }
+            }
+            if ($matched.Count -eq 0) {
+                Write-Step ("  {0}: no answer from the first addresses - trying the range for this host" -f $entry.Name) 'Gray'
+                $matched = @(Get-AliveAddresses -Candidates $candidates -HostName $entry.Name -TimeoutSec 6 -Wanted 4)
+            }
+        }
+        else {
+            # The system hosts check was skipped (custom file or -Force): the
+            # probe above is the only evidence, so use every address it found.
+            $matched = @($alive)
+        }
+
+        if ($matched.Count -gt 0) {
+            # One set of addresses must always produce the same block text: sort
+            # by IP, not by the order DNS happened to answer.
+            $matched = @($matched | Sort-Object { [version]$_ })
+            $entry.Addresses = @($matched)
+            $pinPlan[$entry.Name] = @($matched)
+            $pinnedNames += $entry.Name
+            if ($entry.State -ne 'partial') {
+                Write-Step ("  {0}: no answer without a pin - pinning {1} address(es)" -f $entry.Name, $matched.Count) 'Green'
+            }
+        }
+        else {
+            Write-Step ("  {0}: no answer without a pin and no alternative address answered - not pinned" -f $entry.Name) 'Yellow'
+        }
+    }
 
     # ----- write hosts -----
     $current = Get-HostsText -Path $HostsFile
     $clean = (Get-TextWithoutPin $current.Text).TrimEnd("`r", "`n")
 
-    $block = @($pinStart)
+    $pinUsed = @()
     foreach ($name in $Hosts) {
-        foreach ($ip in $alive) { $block += "$ip $name" }
+        if (-not $pinPlan.ContainsKey($name)) { continue }
+        $pinUsed += @($pinPlan[$name])
     }
-    $block += $pinEnd
+    $pinUsed = @($pinUsed | Select-Object -Unique)
 
-    $newText = $clean + "`r`n`r`n" + ($block -join "`r`n") + "`r`n"
+    if ($pinUsed.Count -gt 0) {
+        Write-Step ''
+        Write-Step ("Using these addresses: {0}" -f ($pinUsed -join ', ')) 'Green'
+    }
+    else {
+        Write-Step ''
+        Write-Step 'No pin is needed - the old block is removed.' 'Green'
+    }
+
+    $newText = $clean + "`r`n"
+    if ($pinUsed.Count -gt 0) {
+        $block = @($pinStart)
+        foreach ($name in $Hosts) {
+            if (-not $pinPlan.ContainsKey($name)) { continue }
+            foreach ($ip in @($pinPlan[$name] | Sort-Object { [version]$_ })) { $block += "$ip $name" }
+        }
+        $block += $pinEnd
+        $newText = $clean + "`r`n`r`n" + ($block -join "`r`n") + "`r`n"
+    }
 
     if ($DryRun) {
+        $hostsState = 'dry run - nothing was written'
         Write-Step ''
         Write-Step '--- resulting hosts (dry run, nothing written) ---' 'DarkGray'
         Write-Step $newText
     }
     elseif ($newText -eq $current.Text) {
+        $hostsState = 'unchanged - the block was already correct'
         Write-Step 'The address list is already correct - nothing to change.' 'Green'
     }
     else {
@@ -1570,7 +2347,23 @@ if ($needFix) {
             # The write is verified, not assumed: a security product can accept it
             # and then restore the old file a moment later.
             $written = Get-HostsText -Path $HostsFile
-            if (-not (Test-PinBlock -Text $written.Text -Addresses $alive -Names $Hosts)) {
+            $pinsLanded = $true
+            if ($pinUsed.Count -gt 0) {
+                $pinsLanded = [bool]($written.Text.Contains($pinStart) -and $written.Text.Contains($pinEnd))
+            }
+            else {
+                # Nothing had to be pinned: the old block must be gone, or a
+                # security product put the stale pins back behind the write.
+                $pinsLanded = -not ($written.Text -match ('(?i)' + [regex]::Escape($pinStart)) -or
+                    $written.Text -match ('(?i)' + [regex]::Escape($pinEnd)))
+            }
+            foreach ($name in $pinnedNames) {
+                if (-not (Test-PinBlock -Text $written.Text -Names @($name) -Addresses @($pinPlan[$name]))) {
+                    $pinsLanded = $false
+                    break
+                }
+            }
+            if (-not $pinsLanded) {
                 Write-Step ''
                 Write-Step 'The address list disappeared right after it was written.' 'Red'
                 Write-Step 'Something protects the hosts file (an antivirus or "Controlled folder access"),' 'Red'
@@ -1582,10 +2375,14 @@ if ($needFix) {
             # The check above proves the text landed. This proves the name, through
             # hosts, reaches a node that serves it. 403/421 means a node answered
             # but refused this host - pinning it is "fixed" with broken images.
+            # The root path is not used for this: the CDN answers 403 on / even
+            # when it serves the host. A missing attachment is a better question:
+            # Discord itself answers 404 there, a node that refuses the name
+            # answers 403/421.
             if ($isSystemFile -and -not $DryRun -and (Test-Path -LiteralPath $curlPath)) {
                 $unserved = @()
-                foreach ($name in $Hosts) {
-                    $probe = Get-HttpsProbe -HostName $name -TimeoutSec 8
+                foreach ($name in $pinnedNames) {
+                    $probe = Get-HttpsProbe -HostName $name -TimeoutSec 8 -Path '/attachments/0/0/probe.png'
                     if ($probe.State -eq 'ok' -and @('403', '421') -notcontains $probe.Http) { continue }
                     $why = 'no answer'
                     if ($probe.State -eq 'ok') { $why = "refused this host (HTTP $($probe.Http))" }
@@ -1608,6 +2405,21 @@ if ($needFix) {
 
             Write-Step "Address list updated. Backup: $backup" 'Green'
             Write-Step 'DNS cache cleared.' 'Green'
+            $hostsChanged = $true
+
+            $pinParts = @()
+            $pinTotal = 0
+            foreach ($name in $pinnedNames) {
+                $count = @($pinPlan[$name]).Count
+                $pinTotal += $count
+                $pinParts += ("{0} ({1})" -f $name, $count)
+            }
+            if ($pinTotal -gt 0) {
+                $hostsState = ("pinned {0} address(es) for {1}" -f $pinTotal, ($pinParts -join ', '))
+            }
+            else {
+                $hostsState = 'no pins needed - the old block was removed'
+            }
         }
         catch {
             Write-Step ''
@@ -1621,6 +2433,7 @@ else {
     $current = Get-HostsText -Path $HostsFile
     $pinState = 'no'
     if ($current.Text -match [regex]::Escape($pinStart)) { $pinState = 'yes' }
+    $hostsState = 'left as is - every host already answers'
 
     Write-Step ''
     Write-Step 'All Discord media hosts answer - the pins are fine, hosts left as is.' 'Green'
@@ -1630,7 +2443,7 @@ else {
         Write-Step 'The bypass is up and the pins are fine - Discord is ready.' 'Cyan'
     }
     else {
-        Write-Step 'The pins are fine. Start zapret if it is not running yet.' 'Cyan'
+        Write-Step 'The pins are fine, but zapret is not running - start it the way you usually do if you need the bypass.' 'Cyan'
     }
     Write-Step 'This file is not a Discord launcher: open Discord from its usual shortcut.' 'Cyan'
 
@@ -1668,26 +2481,74 @@ else {
 # and never launch a client that was not running.
 $restartReason = ''
 if ($RestartDiscord) { $restartReason = 'requested' }
-elseif ($needFix) { $restartReason = 'hosts' }
+elseif ($hostsChanged) { $restartReason = 'hosts' }
 elseif ($bypassChanged) { $restartReason = 'bypass' }
 
 if ($restartReason -and -not ($NoRestart -or $DryRun)) {
     Restart-DiscordClient -Reason $restartReason
 }
 
-if ($DryRun) { return }
+# The report block is computed from the per-host decisions, not from the pins
+# alone: a host that got no address is the one that is still broken.
+$brokenParts = @()
+$partialFailedParts = @()
+foreach ($entry in $hostPlan) {
+    if ($entry.State -eq 'partial') {
+        $failedIps = @($entry.Failed | ForEach-Object { $_.Ip } | Where-Object { $_ })
+        if ($failedIps.Count -gt 0) {
+            $partialFailedParts += ("{0} ({1})" -f $entry.Name, ($failedIps -join ', '))
+        }
+    }
+    if ($entry.State -ne 'working' -and @($entry.Addresses).Count -eq 0) {
+        $brokenParts += $entry.Name
+    }
+}
+if ($brokenParts.Count -gt 0) {
+    $stillBroken = ('not pinned (no address answered): ' + ($brokenParts -join ', '))
+}
+elseif ($partialFailedParts.Count -gt 0) {
+    $stillBroken = ('pinned, but some addresses did not answer: ' + ($partialFailedParts -join '; '))
+}
+elseif ($hostsState -like 'pinned*' -and -not (Test-Winws)) {
+    $stillBroken = 'the bypass is not running, so the pins alone may not be enough'
+}
+else {
+    $stillBroken = 'nothing known - the pinned names answer through a live address'
+}
+
+if ($DryRun) {
+    Write-Diagnostics -Diag $diag -VpnState $vpnState
+    Write-Summary -Diag $diag -VpnState $vpnState -HostsState $hostsState `
+        -StillBroken $stillBroken `
+        -NextStep 'run this file without -DryRun to apply the result'
+    return
+}
 
 if (Test-Winws) {
     Write-Step ''
     Write-Step 'IMPORTANT: do not close the minimized zapret window.' 'Red'
     Write-Step 'It keeps the bypass running - closing it breaks Discord media again.' 'Red'
 }
+else {
+    Write-Step ''
+    if ($hostsState -like 'no pins*') {
+        Write-Step 'zapret is not running - start the bypass if images need it.' 'Yellow'
+    }
+    else {
+        Write-Step 'zapret is not running - the pins stay in hosts, but start the bypass if images need it.' 'Yellow'
+    }
+}
 Write-Step ''
 if ($bypassConfig) {
     Write-Step ("Bypass config in use: {0} (remembered for the next run)." -f (Split-Path -Leaf $bypassConfig)) 'Green'
 }
 
-Write-Step 'The pinned addresses stay in the hosts file, so they keep working after a reboot.' 'Green'
+if ($hostsState -like 'no pins*') {
+    Write-Step 'The hosts file has no pins: the names answered without one, so nothing was forced.' 'Green'
+}
+else {
+    Write-Step 'The pinned addresses stay in the hosts file, so they keep working after a reboot.' 'Green'
+}
 Write-Step 'Everyday use: start zapret the way you always did (general.bat or your shortcut),' 'Cyan'
 Write-Step 'then open Discord from its normal shortcut. You do not need this file every day.' 'Cyan'
 Write-Step 'Run this file again only when Discord images break: it re-probes and re-pins.' 'Gray'
@@ -1697,3 +2558,17 @@ Write-Step 'That start is a little slower (10-60 s) - the check runs every time.
 Write-Step 'A VPN must be off for Discord: this fix needs a direct connection with zapret.' 'Yellow'
 Write-Step 'Undo any time: remove-pins.bat' 'DarkGray'
 Write-Step 'Nothing stays running in the background: no service, no scheduled task, no autostart.' 'DarkGray'
+
+# The one block a person actually reads: findings, what hosts now holds, what is
+# still broken, and the single next step. A failed sweep is not an invitation to
+# try configs at random.
+Write-Diagnostics -Diag $diag -VpnState $vpnState
+$nextStep = 'open Discord; if images are still broken, close it completely and reopen it'
+if ($brokenParts.Count -gt 0) {
+    $nextStep = 'start the current zapret build with its own general.bat; if images still fail, send only Discord through a VPN or a proxy - do not sweep configs at random'
+}
+elseif (-not (Test-Winws)) {
+    $nextStep = 'start zapret the way you usually do, then open Discord'
+}
+Write-Summary -Diag $diag -VpnState $vpnState -HostsState $hostsState `
+    -StillBroken $stillBroken -NextStep $nextStep
