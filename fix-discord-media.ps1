@@ -181,7 +181,7 @@ function Sort-IPv4Addresses {
 }
 
 # Single source of truth for the version. Keep in sync with CHANGELOG.md.
-$AppVersion = '1.11.2'
+$AppVersion = '1.12.0'
 
 $ErrorActionPreference = 'Stop'
 
@@ -247,6 +247,14 @@ $preferred = @(
     '162.159.136.232',
     '162.159.129.233'
 )
+
+# Old curl builds (no --parallel) and a broken parallel batch probe one address
+# at a time. The queue is bounded so a wide range cannot take five minutes: the
+# first pass probes at most 20 addresses at 6 s, the retry at most 4 at 12 s.
+# ExtraIPs, preferred and resolver addresses sit at the front and are always
+# kept inside that queue; a longer list raises the cap to its length.
+$sequentialFirstPassLimit = 20
+$sequentialRetryLimit = 4
 
 # Ports Cloudflare serves the same hostname on. Discord always uses 443; the
 # others exist only to tell "the port is cut" from "the address is dropped".
@@ -750,6 +758,21 @@ function Get-HttpsProbe {
     finally {
         $ErrorActionPreference = $saved
     }
+}
+
+# The one rule for "this node serves the name": on the missing-attachment path
+# an HTTP 2xx, 3xx or 4xx answer other than 403/421 means the CDN node knows the
+# host. 403/421 is a refusal, 5xx is a server failure, and anything else
+# (timeout, TLS failure, no HTTP code) is no answer.
+function Get-PostWriteFailure {
+    param($Probe)
+
+    if ($null -eq $Probe -or [string]$Probe.State -ne 'ok') { return 'no answer' }
+    $code = [string]$Probe.Http
+    if (@('403', '421') -contains $code) { return "refused this host (HTTP $code)" }
+    if ($code -match '^5\d\d$') { return "server error (HTTP $code)" }
+    if ($code -match '^[234]\d\d$') { return '' }
+    return 'no answer'
 }
 
 # Boolean view of the same request: ok / dead / nocurl, for the callers that only
@@ -1439,6 +1462,8 @@ function Get-AliveAddresses {
         }
     }
 
+    $sequentialOnly = ($batch.Count -eq 0)
+    $skippedByBudget = 0
     foreach ($ip in $queue) {
         if ($alive.Count -ge $Wanted) { break }
 
@@ -1453,7 +1478,13 @@ function Get-AliveAddresses {
             continue
         }
 
-        if ($oneByOne -ge $fallbackLimit) { break }
+        if ($oneByOne -ge $fallbackLimit) {
+            if ($sequentialOnly) {
+                $missing = @($queue | Where-Object { -not $batch.ContainsKey($_) }).Count
+                $skippedByBudget = $missing - $oneByOne
+            }
+            break
+        }
         $oneByOne++
 
         Write-Step ("  probing {0} (up to {1} s)" -f $ip, $TimeoutSec) 'Gray'
@@ -1468,6 +1499,12 @@ function Get-AliveAddresses {
         else {
             Write-Step "  $ip  skipped (no curl.exe)" 'DarkGray'
         }
+    }
+
+    # The cap must be visible: a run that probed 20 of 28 candidates says so
+    # instead of looking like the whole range was checked.
+    if ($skippedByBudget -gt 0) {
+        Write-Step ("  probe budget: checked {0} of {1} addresses one by one, {2} skipped" -f $oneByOne, ($oneByOne + $skippedByBudget), $skippedByBudget) 'Yellow'
     }
 
     # One line instead of one per dead address: a wide sweep would otherwise fill
@@ -2134,6 +2171,7 @@ if ($needFix) {
     # verdict stable: two runs do the same work.
     $alive = @()
     $searchDone = $false
+    $firstPassLimit = $sequentialFirstPassLimit
     if ($deadHosts.Count -gt 0 -or -not $isSystemFile -or $Force) {
         $searchDone = $true
         Write-Step ''
@@ -2144,24 +2182,45 @@ if ($needFix) {
             $probeHost = $deadHosts[0]
         }
 
-        $candidates = @($ExtraIPs) + @($preferred) + @(Get-DnsAddresses -Names @($probeHost))
-        $candidates += foreach ($last in 232, 233) {
+        # ExtraIPs, preferred and resolver addresses come first, so the bounded
+        # one-by-one queue never drops them in favour of the hardcoded range.
+        $priorityCandidates = @($ExtraIPs) + @($preferred) + @(Get-DnsAddresses -Names @($probeHost))
+        $priorityCandidates = @($priorityCandidates | Where-Object { $_ } | Select-Object -Unique)
+        $rangeCandidates = @(foreach ($last in 232, 233) {
             foreach ($n in 128..141) { "162.159.$n.$last" }
-        }
-        $candidates = @($candidates | Where-Object { $_ } | Select-Object -Unique)
+        })
+        $candidates = @($priorityCandidates + @($rangeCandidates | Where-Object { $priorityCandidates -notcontains $_ }) | Select-Object -Unique)
+        $firstPassLimit = [Math]::Max($sequentialFirstPassLimit, $priorityCandidates.Count)
 
         Write-Step ("Probing {0} candidate addresses in parallel - up to 30 s." -f $candidates.Count) 'Gray'
-        $alive = @(Get-AliveAddresses -Candidates $candidates -HostName $probeHost -TimeoutSec 6)
+        $alive = @(Get-AliveAddresses -Candidates $candidates -HostName $probeHost -TimeoutSec 6 -Limit $firstPassLimit)
 
         if ($alive.Count -eq 0 -and (Test-Path -LiteralPath $curlPath)) {
             # A short timeout and a thin line look identical from here, so the first
-            # dozen get a second chance with twice the wait before the range is
-            # declared dead.
+            # candidates get a second chance with twice the wait before the range
+            # is declared dead. The one-by-one path retries only four of them.
             Write-Step ''
             Write-Step 'Nothing yet - trying again with a longer wait (slow connections need it).' 'Gray'
-            $retry = @($candidates | Select-Object -First 12)
+            $retryCount = 12
+            if (-not (Test-CurlParallel)) { $retryCount = $sequentialRetryLimit }
+            $retry = @($candidates | Select-Object -First $retryCount)
             Write-Step ("Trying the first {0} again with up to 12 s each." -f $retry.Count) 'Gray'
-            $alive = @(Get-AliveAddresses -Candidates $retry -HostName $probeHost -TimeoutSec 12 -Wanted 4)
+            $alive = @(Get-AliveAddresses -Candidates $retry -HostName $probeHost -TimeoutSec 12 -Wanted 4 -Limit $sequentialRetryLimit)
+        }
+
+        if ($alive.Count -eq 0 -and (Test-Path -LiteralPath $curlPath)) {
+            # The hardcoded range and the system resolver can both miss a range
+            # the world sees. Ask DoH over HTTPS for the same name, keep valid
+            # IPv4 addresses that were not probed yet, and test only those.
+            $dohAnswers = @(Get-DohAddresses -Name $probeHost | Where-Object { Test-IPv4Address ([string]$_) })
+            $dohCandidates = @($dohAnswers | Where-Object { $candidates -notcontains $_ } | Select-Object -Unique)
+            if ($dohCandidates.Count -gt 0) {
+                Write-Step ("DoH returned {0} new address(es) for {1} - probing them." -f $dohCandidates.Count, $probeHost) 'Gray'
+                $alive = @(Get-AliveAddresses -Candidates $dohCandidates -HostName $probeHost -TimeoutSec 6 -Wanted 4 -Limit $sequentialFirstPassLimit)
+            }
+            else {
+                Write-Step ("DoH returned no new address for {0}." -f $probeHost) 'Gray'
+            }
         }
     }
 
@@ -2364,7 +2423,7 @@ if ($needFix) {
             if ($matched.Count -eq 0) {
                 Write-Step ("  {0}: no answer from the first addresses - trying the range for this host" -f $entry.Name) 'Gray'
                 Write-Step ("Probing {0} candidate addresses for {1} - up to 30 s." -f @($candidates).Count, $entry.Name) 'Gray'
-                $matched = @(Get-AliveAddresses -Candidates $candidates -HostName $entry.Name -TimeoutSec 6 -Wanted 4)
+                $matched = @(Get-AliveAddresses -Candidates $candidates -HostName $entry.Name -TimeoutSec 6 -Wanted 4 -Limit $firstPassLimit)
             }
         }
         else {
@@ -2465,21 +2524,31 @@ if ($needFix) {
             }
 
             # The check above proves the text landed. This proves the name, through
-            # hosts, reaches a node that serves it. 403/421 means a node answered
-            # but refused this host - pinning it is "fixed" with broken images.
+            # hosts, reaches a node that serves it, and that every pinned address
+            # serves it too. On the missing-attachment path a node counts as
+            # serving the name only for HTTP 2xx/3xx/4xx except 403/421; a refusal,
+            # a 5xx and no answer all fail the run without removing the block.
             # The root path is not used for this: the CDN answers 403 on / even
-            # when it serves the host. A missing attachment is a better question:
-            # Discord itself answers 404 there, a node that refuses the name
-            # answers 403/421.
+            # when it serves the host. Discord itself answers 404 there, a node
+            # that refuses the name answers 403/421.
             if ($isSystemFile -and -not $DryRun -and (Test-Path -LiteralPath $curlPath)) {
                 $unserved = @()
                 foreach ($name in $pinnedNames) {
                     Write-Step ("  checking {0} through hosts (up to 8 s)" -f $name) 'Gray'
                     $probe = Get-HttpsProbe -HostName $name -TimeoutSec 8 -Path '/attachments/0/0/probe.png'
-                    if ($probe.State -eq 'ok' -and @('403', '421') -notcontains $probe.Http) { continue }
-                    $why = 'no answer'
-                    if ($probe.State -eq 'ok') { $why = "refused this host (HTTP $($probe.Http))" }
-                    $unserved += ("{0} ({1})" -f $name, $why)
+                    $why = Get-PostWriteFailure -Probe $probe
+                    if ($why) {
+                        $unserved += ("{0} ({1})" -f $name, $why)
+                        continue
+                    }
+                    foreach ($ip in @($pinPlan[$name])) {
+                        Write-Step ("  checking {0} via {1} (up to 8 s)" -f $name, $ip) 'Gray'
+                        $addressProbe = Get-HttpsProbe -ResolveTo $ip -HostName $name -TimeoutSec 8 -Path '/attachments/0/0/probe.png'
+                        $addressWhy = Get-PostWriteFailure -Probe $addressProbe
+                        if ($addressWhy) {
+                            $unserved += ("{0} via {1} ({2})" -f $name, $ip, $addressWhy)
+                        }
+                    }
                 }
 
                 if ($unserved.Count -gt 0) {

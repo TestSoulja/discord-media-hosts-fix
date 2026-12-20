@@ -17,6 +17,43 @@ always contains exactly the three working files:
 The workflow builds it with the same Windows PowerShell as the documented local
 command, so the released archive is byte-identical to a local rebuild.
 
+## [1.12.0] - 2026-12-20
+
+### Added
+
+- **DoH fallback when the range and the resolver find nothing.** After the
+  normal sweep and the 12 s retry return no living address and `curl.exe` is
+  present, the script asks `https://1.1.1.1/dns-query` for
+  `media.discordapp.net`, keeps valid IPv4 answers that were not probed yet and
+  probes only those. It prints
+  `DoH returned N new address(es) for media.discordapp.net - probing them.` and
+  still exits with code `2` when no new answer answers. A healthy hosts check
+  or a successful sweep never calls DoH.
+- **Per-address post-write verification.** After the write, every pinned name
+  is requested through `hosts` and every pinned address is requested on its own
+  with `--resolve` at `/attachments/0/0/probe.png`. A failure names the host and
+  the address (`name via ip (...)`).
+- **Console entry paths are tested through `cmd`.** The suite runs the real
+  `.bat` files for the VPN menu choices 1 and 2, `remove-pins.bat` with and
+  without a pin block, a declined elevation prompt and the script's refusal of
+  a system hosts write without administrator rights. The Windows UAC dialog
+  itself and an elevated double-click remain a manual check (see `BACKLOG.md`).
+
+### Changed
+
+- **Old curl builds get a bounded one-by-one probe queue.** Without
+  `--parallel` the first pass probes at most 20 addresses at 6 s and the retry
+  at most 4 at 12 s: 168 s for the 28-address list instead of 312 s. The cut is
+  printed as `probe budget: checked X of Y addresses one by one, Z skipped`.
+  `-ExtraIPs`, preferred and resolver answers stay inside the queue; the
+  parallel path is not capped.
+- **The post-write check treats HTTP 5xx as a failure and checks each pinned
+  address.** On the missing-attachment path a node counts as serving the name
+  only for HTTP 2xx, 3xx or 4xx other than `403`/`421`: `403`/`421` is still
+  `refused this host (HTTP ...)`, a 5xx is `server error (HTTP ...)`, anything
+  else is no answer. The block stays in `hosts` (undo with `remove-pins.bat`)
+  and the run exits with code `1`.
+
 ## [1.11.2] - 2026-12-20
 
 ### Fixed

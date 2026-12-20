@@ -34,6 +34,8 @@ function Invoke-CurlRaw {
     $all = ($CurlArgs -join ' ')
     $alive = @(__ALIVE__)
     $drop = @(__DROP__)
+    $bad = @(__BAD__)
+    $badCode = '__BADCODE__'
     $global:LASTEXITCODE = 0
     if ('__ARGVLOG__' -ne '') {
         foreach ($a in $CurlArgs) { Add-Content -LiteralPath '__ARGVLOG__' -Value (ConvertTo-Json -Compress $a) -Encoding UTF8 }
@@ -83,6 +85,11 @@ function Invoke-CurlRaw {
         return @('000 4.000 0.000 0.000')
     }
 
+    if ($bad -contains $ips[0]) {
+        if ($badCode -eq '000') { $global:LASTEXITCODE = 28; return @('000') }
+        $global:LASTEXITCODE = 0
+        return @($badCode)
+    }
     if ($alive -contains $ips[0]) { $global:LASTEXITCODE = 0; return @('200') }
     $global:LASTEXITCODE = 28
     return @('000')
@@ -111,13 +118,18 @@ function New-Variant {
         [string]$ThroughCode = '200',
         [string]$PathCode = '',
         [string[]]$DnsIps = @(),
+        [string[]]$DohIps = @(),
         [string]$ArgvLog = '',
         [string[]]$DropIps = @(),
+        [string[]]$BadAddressIps = @(),
+        [string]$BadAddressCode = '503',
         [switch]$GlueLines,
         [string[]]$ZapretProcesses = @(),
         [switch]$WinwsAfterStart,
         [switch]$RealHostProbe,
-        [string]$StartMarker = ''
+        [string]$StartMarker = '',
+        [switch]$NotAdmin,
+        [string]$DefaultHosts = ''
     )
 
     $code = $src
@@ -126,9 +138,17 @@ function New-Variant {
             '$isSystemFile = ([IO.Path]::GetFullPath($HostsFile) -eq [IO.Path]::GetFullPath($systemHosts))',
             '$isSystemFile = $true')
     }
-    $code = $code.Replace(
-        '$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)',
-        '$true')
+    if ($DefaultHosts) {
+        $hostsLiteral = $DefaultHosts.Replace("'", "''")
+        $defaultHostsLine = '[string]$HostsFile = (Join-Path $env:SystemRoot ''System32\drivers\etc\hosts''),'
+        if (-not $code.Contains($defaultHostsLine)) {
+            throw ("Test harness failed to find the HostsFile default in '{0}'." -f $Name)
+        }
+        $code = $code.Replace($defaultHostsLine, ("[string]`$HostsFile = '{0}'," -f $hostsLiteral))
+    }
+    $adminExpression = '$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)'
+    if ($NotAdmin) { $code = $code.Replace($adminExpression, '$false') }
+    else { $code = $code.Replace($adminExpression, '$true') }
     # Stub the stop of a running client whatever the indentation is, then make
     # sure nothing that could kill a real process survived into the variant.
     $stopPattern = '(?m)^[ \t]*Get-Process -Name \$name -ErrorAction SilentlyContinue \| Stop-Process -Force -ErrorAction SilentlyContinue'
@@ -175,6 +195,7 @@ function Get-TlsInterceptor { param([string[]]`$HostNames = @('discord.com','exa
 function Invoke-CurlRaw { param([string[]]`$CurlArgs) `$global:LASTEXITCODE = 0; return @('200') }
 function Test-CurlParallel { return `$true }
 function Get-DnsAddresses { param([string[]]`$Names = @('media.discordapp.net'), [int]`$Max = 12, [switch]`$DnsOnly) return @() }
+function Get-DohAddresses { param([string]`$Name = 'media.discordapp.net', [int]`$TimeoutSec = 6) return @() }
 function Get-DnsDiagnosis { param([string]`$Name = 'media.discordapp.net', [string[]]`$Pinned = @()) return [pscustomobject]@{ Name = `$Name; System = @('162.159.141.232'); Doh = @('162.159.141.232'); Verdict = 'match' } }
 function Get-Ipv6Diagnosis { param([string[]]`$Names = @('media.discordapp.net'), [int]`$Max = 6) return [pscustomobject]@{ Present = `$false; Answers = `$false; Addresses = @() } }
 function Get-SystemProxy { return '' }
@@ -237,7 +258,8 @@ function Get-HostsText { param([string]$Path)
         $aliveList = (@($AliveIps | ForEach-Object { "'$_'" }) -join ',')
         $dropList = (@($DropIps | ForEach-Object { "'$_'" }) -join ',')
         $glue = if ($GlueLines) { 'yes' } else { 'no' }
-        $stubs += "`r`n" + $fakeCurl.Replace('__ALIVE__', $aliveList).Replace('__THROUGH__', $ThroughCode).Replace('__PATHCODE__', $PathCode).Replace('__ARGVLOG__', $ArgvLog).Replace('__DROP__', $dropList).Replace('__GLUE__', $glue)
+        $badList = (@($BadAddressIps | ForEach-Object { "'$_'" }) -join ',')
+        $stubs += "`r`n" + $fakeCurl.Replace('__ALIVE__', $aliveList).Replace('__THROUGH__', $ThroughCode).Replace('__PATHCODE__', $PathCode).Replace('__ARGVLOG__', $ArgvLog).Replace('__DROP__', $dropList).Replace('__BAD__', $badList).Replace('__BADCODE__', $BadAddressCode).Replace('__GLUE__', $glue)
     }
     if ($NoParallel) {
         $stubs += "`r`n" + 'function Test-CurlParallel { return $false }'
@@ -245,6 +267,10 @@ function Get-HostsText { param([string]$Path)
     if ($DnsIps.Count -gt 0) {
         $dnsList = (@($DnsIps | ForEach-Object { "'$_'" }) -join ',')
         $stubs += "`r`n" + ('function Get-DnsAddresses {{ param([string[]]$Names = @(), [int]$Max = 12, [switch]$DnsOnly) return @({0}) }}' -f $dnsList)
+    }
+    if ($DohIps.Count -gt 0) {
+        $dohList = (@($DohIps | ForEach-Object { "'$_'" }) -join ',')
+        $stubs += "`r`n" + ('function Get-DohAddresses {{ param([string]$Name = ''media.discordapp.net'', [int]$TimeoutSec = 6) return @({0}) }}' -f $dohList)
     }
     if ($ZapretProcesses.Count -gt 0) {
         $procList = @($ZapretProcesses | ForEach-Object {
@@ -283,7 +309,7 @@ function Test-Winws {
         'Get-AliveAddresses', 'Get-BlockDiagnosis',
         'Get-PortVerdict', 'Get-TlsIssuer', 'Get-TlsInterceptor',
         'Invoke-CurlRaw', 'Test-CurlParallel', 'Get-DnsAddresses',
-        'Get-DnsDiagnosis', 'Get-Ipv6Diagnosis', 'Get-SystemProxy',
+        'Get-DohAddresses', 'Get-DnsDiagnosis', 'Get-Ipv6Diagnosis', 'Get-SystemProxy',
         'Get-ZapretRunningProcess', 'Get-HostProbe'
     )
     if ($RevertHosts) { $stubTargets += 'Get-HostsText' }
@@ -779,6 +805,54 @@ Check 'sweep: a glued batch is refused, not guessed' `
     ((Has $r 'the parallel probe reported nothing') -and (Count-Lines $hosts '^162\.159\.') -eq 0) `
     (($r.Lines | Where-Object { $_ -match 'parallel probe' }) -join '; ')
 
+# ---------- old curl: bounded one-by-one queue ----------
+# Without --parallel the first pass stops after 20 addresses and the retry after
+# 4 (20 x 6 s + 4 x 12 s = 168 s instead of 312 s). The cut is named with real
+# counts, and an address after the cap is not probed on that run.
+$budget = New-Variant -Name 'sweep-budget' -SystemFile -FakeProbes -RealProbes -NoParallel `
+    -AliveIps @('162.159.141.233')
+New-HostsFile $hosts $plainHosts
+$before = File-Hash $hosts
+$r = Invoke-Script $budget @('-NoZapret', '-HostsFile', $hosts, '-IgnoreVpn', '-Force')
+Check 'sweep: old curl stops at the 20-address budget and names the cut' `
+    ($r.Exit -eq 2 -and
+     (Has $r 'probe budget: checked 20 of 28 addresses one by one, 8 skipped') -and
+     (Has $r 'Trying the first 4 again with up to 12 s each.') -and
+     (File-Hash $hosts) -eq $before) `
+    ("exit=$($r.Exit) " + (($r.Lines | Where-Object { $_ -match 'probe budget|Trying the first' }) -join '; '))
+
+# The parallel path is unchanged: all 28 candidates go through one batch, so an
+# answer at the very end is found and no one-by-one budget line appears.
+$parallelWide = New-Variant -Name 'sweep-parallel-wide' -SystemFile -FakeProbes -RealProbes `
+    -AliveIps @('162.159.141.233')
+New-HostsFile $hosts $plainHosts
+$r = Invoke-Script $parallelWide @('-NoZapret', '-HostsFile', $hosts, '-IgnoreVpn', '-Force')
+Check 'sweep: the parallel path is not capped and finds the last address' `
+    ($r.Exit -eq 0 -and (Count-Lines $hosts '^162\.159\.141\.233 media\.discordapp\.net') -eq 1 -and
+     -not (Has $r 'probe budget:')) `
+    ("exit=$($r.Exit)")
+
+# The limited queue must keep -ExtraIPs and resolver answers even when they push
+# the queue longer than 20: those come from the user / the resolver, not from
+# the hardcoded range guess.
+$manyExtras = @(1..21 | ForEach-Object { "203.0.113.$_" }) -join ','
+$budgetExtra = New-Variant -Name 'sweep-budget-extra' -SystemFile -FakeProbes -RealProbes -NoParallel `
+    -AliveIps @('203.0.113.21')
+New-HostsFile $hosts $plainHosts
+$r = Invoke-Script $budgetExtra @('-NoZapret', '-HostsFile', $hosts, '-IgnoreVpn', '-Force', '-ExtraIPs', $manyExtras)
+Check 'sweep: old curl keeps -ExtraIPs inside the limited queue' `
+    ($r.Exit -eq 0 -and (Count-Lines $hosts '^203\.0\.113\.21 media\.discordapp\.net') -eq 1) `
+    ("exit=$($r.Exit)")
+
+$manyDns = @(1..12 | ForEach-Object { "203.0.113.$_" })
+$budgetDns = New-Variant -Name 'sweep-budget-dns' -SystemFile -FakeProbes -RealProbes -NoParallel `
+    -AliveIps @('203.0.113.12') -DnsIps $manyDns
+New-HostsFile $hosts $plainHosts
+$r = Invoke-Script $budgetDns @('-NoZapret', '-HostsFile', $hosts, '-IgnoreVpn', '-Force')
+Check 'sweep: old curl keeps resolver answers inside the limited queue' `
+    ($r.Exit -eq 0 -and (Count-Lines $hosts '^203\.0\.113\.12 media\.discordapp\.net') -eq 1) `
+    ("exit=$($r.Exit)")
+
 # ---------- candidates: the resolver is a source too ----------
 $dns = New-Variant -Name 'dns-candidates' -SystemFile -FakeProbes -RealProbes `
     -AliveIps @('188.114.97.3') -DnsIps @('188.114.97.3')
@@ -787,6 +861,66 @@ $r = Invoke-Script $dns @('-NoZapret', '-HostsFile', $hosts, '-IgnoreVpn', '-For
 Check 'candidates: an address from the resolver is probed and pinned' `
     ($r.Exit -eq 0 -and (Count-Lines $hosts '^188\.114\.97\.3 media\.discordapp\.net') -eq 1) `
     ("exit=$($r.Exit)")
+
+# ---------- DoH fallback: only after the range and resolver found nothing -----
+$dohLive = New-Variant -Name 'doh-live' -SystemFile -FakeProbes -RealProbes `
+    -AliveIps @('203.0.113.9') -DohIps @('203.0.113.9') -Runner '@()'
+New-HostsFile $hosts $plainHosts
+$r = Invoke-Script $dohLive @('-NoZapret', '-HostsFile', $hosts, '-IgnoreVpn', '-Force')
+Check 'doh: an address outside the range from DoH is probed and pinned' `
+    ($r.Exit -eq 0 -and
+     (Has $r 'DoH returned 1 new address(es) for media.discordapp.net - probing them.') -and
+     (Count-Lines $hosts '^203\.0\.113\.9 media\.discordapp\.net') -eq 1) `
+    ("exit=$($r.Exit)")
+
+$dohDead = New-Variant -Name 'doh-dead' -SystemFile -FakeProbes -RealProbes `
+    -DohIps @('203.0.113.9', '2606:4700::1', 'not-an-ip') -Runner '@()'
+New-HostsFile $hosts $plainHosts
+$before = File-Hash $hosts
+$r = Invoke-Script $dohDead @('-NoZapret', '-HostsFile', $hosts, '-IgnoreVpn', '-Force')
+Check 'doh: a dead answer and non-IPv4 values do not get pinned' `
+    ($r.Exit -eq 2 -and
+     (Has $r 'DoH returned 1 new address(es) for media.discordapp.net - probing them.') -and
+     (Count-Lines $hosts '^203\.0\.113\.9 ') -eq 0 -and
+     (File-Hash $hosts) -eq $before) `
+    ("exit=$($r.Exit)")
+
+$dohKnown = New-Variant -Name 'doh-known' -SystemFile -FakeProbes -RealProbes `
+    -DohIps @('162.159.141.232', '2606:4700::1', 'not-an-ip') -Runner '@()'
+New-HostsFile $hosts $plainHosts
+$before = File-Hash $hosts
+$r = Invoke-Script $dohKnown @('-NoZapret', '-HostsFile', $hosts, '-IgnoreVpn', '-Force')
+Check 'doh: an address already probed is not probed again' `
+    ($r.Exit -eq 2 -and
+     (Has $r 'DoH returned no new address for media.discordapp.net.') -and
+     (File-Hash $hosts) -eq $before) `
+    ("exit=$($r.Exit)")
+
+$dohMarker = Join-Path $testRoot 'doh-called.txt'
+Remove-Item -LiteralPath $dohMarker -ErrorAction SilentlyContinue
+$dohMarkerStub = @"
+function Get-DohAddresses {
+    param([string]`$Name = 'media.discordapp.net', [int]`$TimeoutSec = 6)
+    Set-Content -LiteralPath '$dohMarker' -Value `$Name -Encoding ASCII
+    return @('203.0.113.9')
+}
+"@
+$dohHealthy = New-Variant -Name 'doh-healthy' -SystemFile -FakeProbes -RealProbes `
+    -AliveIps @('162.159.137.232') -ExtraStubs $dohMarkerStub -Runner '@()'
+New-HostsFile $hosts $plainHosts
+$r = Invoke-Script $dohHealthy @('-NoZapret', '-HostsFile', $hosts, '-IgnoreVpn', '-Force')
+Check 'doh: a successful sweep never calls DoH' `
+    ($r.Exit -eq 0 -and -not (Test-Path -LiteralPath $dohMarker) -and
+     (Count-Lines $hosts '^162\.159\.137\.232 media\.discordapp\.net') -eq 1 -and
+     (Count-Lines $hosts '203\.0\.113\.9') -eq 0) `
+    ("exit=$($r.Exit) marker=$(Test-Path -LiteralPath $dohMarker)")
+
+$dohPinsOk = New-Variant -Name 'doh-pins-ok' -SystemFile -Media 'ok' -Runner '@()' -ExtraStubs $dohMarkerStub
+New-HostsFile $hosts $plainHosts
+$r = Invoke-Script $dohPinsOk @('-NoZapret', '-HostsFile', $hosts, '-IgnoreVpn')
+Check 'doh: a healthy hosts check never calls DoH' `
+    ($r.Exit -eq 0 -and -not (Test-Path -LiteralPath $dohMarker)) `
+    ("exit=$($r.Exit) marker=$(Test-Path -LiteralPath $dohMarker)")
 
 # ---------- -ExtraIPs: IPv4 only ----------
 $extraIpv4 = New-Variant -Name 'extra-ipv4' -SystemFile -FakeProbes -RealProbes `
@@ -864,6 +998,44 @@ New-HostsFile $hosts $plainHosts
 $r = Invoke-Script $rootForbidden @('-NoZapret', '-HostsFile', $hosts, '-IgnoreVpn', '-Force')
 Check 'verify: root 403 with a served attachment path is still a success' `
     ($r.Exit -eq 0 -and (Has $r 'Address list updated') -and -not (Has $r 'refused this host')) `
+    ("exit=$($r.Exit)")
+
+# A 5xx is a server failure, not a served name: the run exits 1 and leaves the
+# block in hosts (undo is remove-pins.bat) without silently rolling it back.
+$serverError = New-Variant -Name 'verify-503' -SystemFile -FakeProbes -RealProbes `
+    -AliveIps @('162.159.137.232') -ThroughCode '503'
+New-HostsFile $hosts $plainHosts
+$r = Invoke-Script $serverError @('-NoZapret', '-HostsFile', $hosts, '-IgnoreVpn', '-Force')
+Check 'verify: an HTTP 5xx answer is a failure, not a served name' `
+    ($r.Exit -eq 1 -and (Has $r 'do not answer through them') -and
+     (Has $r 'server error (HTTP 503)') -and -not (Has $r 'Address list updated')) `
+    ("exit=$($r.Exit)")
+Check 'verify: a failed 5xx check does not silently roll back hosts' `
+    ((Count-Lines $hosts '^162\.159\.137\.232 media\.discordapp\.net') -eq 1)
+
+# Through hosts the first address serves the name, but one of the pinned
+# addresses does not: per-address verification catches it and names the culprit.
+$addrFail = New-Variant -Name 'verify-per-address' -SystemFile -FakeProbes -RealProbes `
+    -AliveIps @('162.159.137.232', '162.159.138.232') `
+    -BadAddressIps @('162.159.138.232') -BadAddressCode '503'
+New-HostsFile $hosts $plainHosts
+$r = Invoke-Script $addrFail @('-NoZapret', '-HostsFile', $hosts, '-IgnoreVpn', '-Force')
+Check 'verify: a pinned address that fails per-address is named and fails the run' `
+    ($r.Exit -eq 1 -and
+     (Has $r 'media.discordapp.net via 162.159.138.232 (server error (HTTP 503))') -and
+     -not (Has $r 'Address list updated')) `
+    ("exit=$($r.Exit)")
+Check 'verify: a per-address failure leaves the pins in hosts for undo' `
+    ((Count-Lines $hosts '^162\.159\.138\.232 media\.discordapp\.net') -eq 1)
+
+# The same per-address answer with 404 is served: only 403/421 (and 5xx) fail.
+$addr404 = New-Variant -Name 'verify-per-address-404' -SystemFile -FakeProbes -RealProbes `
+    -AliveIps @('162.159.137.232', '162.159.138.232') `
+    -BadAddressIps @('162.159.138.232') -BadAddressCode '404'
+New-HostsFile $hosts $plainHosts
+$r = Invoke-Script $addr404 @('-NoZapret', '-HostsFile', $hosts, '-IgnoreVpn', '-Force')
+Check 'verify: a 404 per-address answer counts as served' `
+    ($r.Exit -eq 0 -and (Has $r 'Address list updated')) `
     ("exit=$($r.Exit)")
 
 # Without curl nothing can be checked through the names: the run says the list is
@@ -1326,6 +1498,181 @@ Check 'probe: first cdn address hangs, the rest answer -> pin the answering 4' `
      (Count-Lines $hosts 'cdn\.discordapp\.com') -eq 4 -and
      (Count-Lines $hosts '^162\.159\.128\.232 ') -eq 0) `
     ("exit=$($r.Exit)")
+
+# ---------- real console entry points: VPN menu, remove-pins, admin refusal ---
+# The three .bat files are driven through cmd. The actual Windows UAC consent
+# dialog cannot be answered headlessly: fltmc answers 0 in the already-elevated
+# cases, and 1 with a declined elevation command in the refusal case. The real
+# UAC prompt and an elevated double-click stay a manual check (see BACKLOG.md).
+function Invoke-BatConsole {
+    param(
+        [string]$Directory,
+        [string]$FileName,
+        [string]$Arguments = '',
+        [string]$InputText = '',
+        [string]$PathPrefix = ''
+    )
+    $outFile = Join-Path $Directory 'bat-console-out.txt'
+    $inFile = Join-Path $Directory 'bat-console-in.txt'
+    Remove-Item -LiteralPath $outFile -ErrorAction SilentlyContinue
+    $textIn = $InputText -replace "`r?`n", "`r`n"
+    if (-not $textIn.EndsWith("`r`n")) { $textIn += "`r`n" }
+    [IO.File]::WriteAllText($inFile, $textIn, [Text.Encoding]::ASCII)
+    $savedPath = $env:PATH
+    Push-Location $Directory
+    try {
+        if ($PathPrefix) { $env:PATH = $PathPrefix + ';' + $savedPath }
+        # The input arrives through a pipe, not a file handle: the .bat runs
+        # chcp 65001 first, and chcp drains a redirected input file before the
+        # script can read the answer. A pipe keeps the whole line for Read-Host.
+        & cmd /c "type `"$inFile`" | `"$FileName`" $Arguments > `"$outFile`" 2>&1"
+        $code = $LASTEXITCODE
+        $text = ''
+        if (Test-Path -LiteralPath $outFile) { $text = [IO.File]::ReadAllText($outFile) }
+        return @{ Exit = $code; Text = $text }
+    }
+    finally {
+        $env:PATH = $savedPath
+        Pop-Location
+    }
+}
+
+function New-BatBundle {
+    param([string]$Name, [string]$VariantPath)
+    $dir = Join-Path $testRoot ("bat-console-{0}" -f $Name)
+    Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    Copy-Item -LiteralPath (Join-Path $root 'fix-discord-media.bat') -Destination $dir -Force
+    Copy-Item -LiteralPath (Join-Path $root 'remove-pins.bat') -Destination $dir -Force
+    Copy-Item -LiteralPath $VariantPath -Destination (Join-Path $dir 'fix-discord-media.ps1') -Force
+    return $dir
+}
+
+# The .bat calls fltmc and powershell as commands. A .cmd stub cannot stand in
+# for them: cmd transfers control to another batch file and never returns to the
+# caller. Real executables copied from System32 keep that contract:
+#   hostname.exe exits 0 silently (elevated);
+#   where.exe exits non-zero silently with these arguments (not elevated /
+#   declined elevation).
+function New-BatPathStubs {
+    param([string]$Name, [int]$FltmcExit = 0, [switch]$DeclineElevation)
+    $dir = Join-Path $testRoot ("bat-path-{0}" -f $Name)
+    Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    $okExe = Join-Path $env:SystemRoot 'System32\hostname.exe'
+    $failExe = Join-Path $env:SystemRoot 'System32\where.exe'
+    if ($FltmcExit -eq 0) { Copy-Item -LiteralPath $okExe -Destination (Join-Path $dir 'fltmc.exe') -Force }
+    else { Copy-Item -LiteralPath $failExe -Destination (Join-Path $dir 'fltmc.exe') -Force }
+    if ($DeclineElevation) {
+        Copy-Item -LiteralPath $failExe -Destination (Join-Path $dir 'powershell.exe') -Force
+    }
+    return $dir
+}
+
+$batElevatedPath = New-BatPathStubs -Name 'elevated' -FltmcExit 0
+$batDeclinedPath = New-BatPathStubs -Name 'declined' -FltmcExit 1 -DeclineElevation
+
+# VPN menu, choice 1 (Enter = classic): the real .bat enables the menu, the
+# script reads the answer from the console and stops with code 3, hosts untouched.
+$batVpn1Hosts = Join-Path $testRoot 'bat-vpn1-hosts.txt'
+New-HostsFile $batVpn1Hosts $plainHosts
+$before = File-Hash $batVpn1Hosts
+$batVpn1Variant = New-Variant -Name 'bat-vpn-choose-1' -Media 'ok' -VpnStub -Runner '@()' -DefaultHosts $batVpn1Hosts
+$batVpn1Dir = New-BatBundle -Name 'vpn-choose-1' -VariantPath $batVpn1Variant
+$b = Invoke-BatConsole -Directory $batVpn1Dir -FileName 'fix-discord-media.bat' -Arguments '' -InputText '' -PathPrefix $batElevatedPath
+Check 'console: fix-discord-media.bat VPN choice 1 stops with code 3 and changes nothing' `
+    ($b.Exit -eq 3 -and
+     $b.Text.Contains('Classic - stop here') -and
+     $b.Text.Contains('With the VPN on') -and
+     $b.Text.Contains('VPN is on: TestVPN. Nothing was changed.') -and
+     $b.Text.Contains('Finished with exit code 3.') -and
+     (File-Hash $batVpn1Hosts) -eq $before) `
+    ("exit=$($b.Exit) " + (($b.Text -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -Last 5) -join ' | '))
+
+# VPN menu, choice 2: the same .bat, the answer comes through the console, and
+# the pins land in the temp hosts file.
+$batVpn2Hosts = Join-Path $testRoot 'bat-vpn2-hosts.txt'
+New-HostsFile $batVpn2Hosts $plainHosts
+$batVpn2Variant = New-Variant -Name 'bat-vpn-choose-2' -Media 'dead' -AliveStub -VpnStub -Runner '@()' -DefaultHosts $batVpn2Hosts
+$batVpn2Dir = New-BatBundle -Name 'vpn-choose-2' -VariantPath $batVpn2Variant
+$b = Invoke-BatConsole -Directory $batVpn2Dir -FileName 'fix-discord-media.bat' -Arguments '-NoZapret -NoRestart' -InputText '2' -PathPrefix $batElevatedPath
+Check 'console: fix-discord-media.bat VPN choice 2 continues and pins hosts' `
+    ($b.Exit -eq 0 -and
+     $b.Text.Contains('Classic - stop here') -and
+     $b.Text.Contains('Continuing with the VPN on (TestVPN).') -and
+     (Count-Lines $batVpn2Hosts '^162\.159\.') -eq 16 -and
+     -not $b.Text.Contains('Finished with exit code')) `
+    ("exit=$($b.Exit) pins=$(Count-Lines $batVpn2Hosts '^162\.159\.')")
+
+# remove-pins.bat, with the block present: the block goes, the rest stays.
+$batRemoveHosts = Join-Path $testRoot 'bat-remove-hosts.txt'
+$batWithBlock = "# >>> discord-media-pin (auto) >>>`r`n162.159.141.232 media.discordapp.net`r`n# <<< discord-media-pin (auto) <<<`r`n127.0.0.1 localhost`r`n"
+New-HostsFile $batRemoveHosts $batWithBlock
+$batRemoveVariant = New-Variant -Name 'bat-remove-pins' -Media 'ok' -Runner '@()' -DefaultHosts $batRemoveHosts
+$batRemoveDir = New-BatBundle -Name 'remove-pins' -VariantPath $batRemoveVariant
+$b = Invoke-BatConsole -Directory $batRemoveDir -FileName 'remove-pins.bat' -Arguments '' -PathPrefix $batElevatedPath
+Check 'console: remove-pins.bat removes the block and confirms it' `
+    ($b.Exit -eq 0 -and
+     $b.Text.Contains('Removing the pin block from hosts.') -and
+     $b.Text.Contains('Done - the pins are removed.') -and
+     (Count-Lines $batRemoveHosts 'discord-media-pin') -eq 0 -and
+     (Count-Lines $batRemoveHosts '127\.0\.0\.1 localhost') -eq 1) `
+    ("exit=$($b.Exit) " + (($b.Text -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -Last 4) -join ' | '))
+
+# remove-pins.bat, no block: says so (the "no" confirmation) and changes nothing.
+$batNoBlockHosts = Join-Path $testRoot 'bat-remove-noblock-hosts.txt'
+New-HostsFile $batNoBlockHosts $plainHosts
+$before = File-Hash $batNoBlockHosts
+$batNoBlockVariant = New-Variant -Name 'bat-remove-no-pins' -Media 'ok' -Runner '@()' -DefaultHosts $batNoBlockHosts
+$batNoBlockDir = New-BatBundle -Name 'remove-pins-noblock' -VariantPath $batNoBlockVariant
+$b = Invoke-BatConsole -Directory $batNoBlockDir -FileName 'remove-pins.bat' -Arguments '' -PathPrefix $batElevatedPath
+Check 'console: remove-pins.bat with no block confirms nothing changed' `
+    ($b.Exit -eq 0 -and
+     $b.Text.Contains('No pin block found - hosts not changed.') -and
+     $b.Text.Contains('Done - the pins are removed.') -and
+     (File-Hash $batNoBlockHosts) -eq $before) `
+    ("exit=$($b.Exit) " + (($b.Text -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -Last 4) -join ' | '))
+
+# Without admin rights the .bat asks for elevation; when elevation is declined
+# it says so and runs neither script. This is the .bat half of the refusal path.
+$batDeclineHosts = Join-Path $testRoot 'bat-decline-hosts.txt'
+New-HostsFile $batDeclineHosts $plainHosts
+$before = File-Hash $batDeclineHosts
+$batDeclineVariant = New-Variant -Name 'bat-decline' -Media 'ok' -Runner '@()' -DefaultHosts $batDeclineHosts
+$batDeclineDir = New-BatBundle -Name 'decline-fix' -VariantPath $batDeclineVariant
+$b = Invoke-BatConsole -Directory $batDeclineDir -FileName 'fix-discord-media.bat' -Arguments '' -PathPrefix $batDeclinedPath
+Check 'console: fix-discord-media.bat reports a declined elevation prompt' `
+    ($b.Text.Contains('Requesting administrator rights...') -and
+     $b.Text.Contains('Administrator rights were declined.') -and
+     $b.Text.Contains('Right-click this file and choose "Run as administrator".') -and
+     -not $b.Text.Contains('was unexpected') -and
+     (File-Hash $batDeclineHosts) -eq $before) `
+    ("exit=$($b.Exit) " + (($b.Text -split "`r?`n" | Where-Object { $_.Trim() }) -join ' | '))
+
+$batDeclineRemoveDir = New-BatBundle -Name 'decline-remove' -VariantPath $batDeclineVariant
+$b = Invoke-BatConsole -Directory $batDeclineRemoveDir -FileName 'remove-pins.bat' -Arguments '' -PathPrefix $batDeclinedPath
+Check 'console: remove-pins.bat reports a declined elevation prompt' `
+    ($b.Text.Contains('Requesting administrator rights...') -and
+     $b.Text.Contains('Administrator rights were declined.') -and
+     -not $b.Text.Contains('was unexpected') -and
+     (File-Hash $batDeclineHosts) -eq $before) `
+    ("exit=$($b.Exit) " + (($b.Text -split "`r?`n" | Where-Object { $_.Trim() }) -join ' | '))
+
+# The script itself refuses a system hosts write without admin rights: driven
+# through the real .bat with a variant whose Test-Admin answers false.
+$batNoAdminHosts = Join-Path $testRoot 'bat-no-admin-hosts.txt'
+New-HostsFile $batNoAdminHosts $plainHosts
+$before = File-Hash $batNoAdminHosts
+$batNoAdminVariant = New-Variant -Name 'bat-no-admin' -SystemFile -NotAdmin -Media 'ok' -Runner '@()' -DefaultHosts $batNoAdminHosts
+$batNoAdminDir = New-BatBundle -Name 'no-admin-fix' -VariantPath $batNoAdminVariant
+$b = Invoke-BatConsole -Directory $batNoAdminDir -FileName 'fix-discord-media.bat' -Arguments '-NoZapret' -PathPrefix $batElevatedPath
+Check 'console: fix-discord-media.bat refuses a system hosts write without admin rights' `
+    ($b.Exit -eq 1 -and
+     $b.Text.Contains('Administrator rights are required to edit the hosts file.') -and
+     $b.Text.Contains('Finished with exit code 1.') -and
+     -not $b.Text.Contains('Probing Cloudflare addresses') -and
+     (File-Hash $batNoAdminHosts) -eq $before) `
+    ("exit=$($b.Exit) " + (($b.Text -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -Last 5) -join ' | '))
 
 # ---------- result ----------
 Write-Host ''

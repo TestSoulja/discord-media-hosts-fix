@@ -6,32 +6,26 @@ and the release checks.
 
 ## Probing
 
-1. **The candidate range is still a guess.** `162.159.128-141.{232,233}` plus the
-   resolver answer covers the networks seen so far. A user report from a range
-   outside it would be the moment to ask DoH for the same name instead of
-   widening the hardcoded list again.
-2. **The sequential fallback is slow on old curl builds.** Without `--parallel`
-   (curl older than 7.66, Windows 10 1803-1909) a wide sweep probes every
-   candidate one at a time. Measured on the filtered network in development:
-   58 s with `--parallel`, about five minutes without it, for the same 28
-   addresses. The README says so; a report from such a machine would decide
-   whether the fallback needs its own shorter limit.
-3. **The post-write check uses the default resolver path only.** It asks
-   `https://<name>/` and accepts any answer except `403`/`421`. A CDN that
-   answers `403` on `/` on a healthy network would fail the run; nothing seen so
-   far does that (Discord answers `404` for `/`). If a report says "everything
-   was fine before 1.10.0", this check is the first suspect: the probe records
-   the code, so the report names it.
+The three probing gaps are closed in 1.12.0: a DoH fallback asks
+`https://1.1.1.1/dns-query` when the range, resolver and retry find nothing and
+probes only new valid IPv4 answers; old curl builds get a bounded queue (at most
+20 addresses at 6 s on the first pass, 4 at 12 s on the retry, with the cut
+named); and the post-write check requests every pinned name and every pinned
+address at `/attachments/0/0/probe.png`, failing on 403/421, 5xx and no answer
+and naming the failing address.
 
 ## Testing
 
-1. **The entry-point checks start only two paths.** The suite runs the real
-   `.bat` files through `cmd` for `-Version` and for the missing-`.ps1` message,
-   which is what catches a parse error before anything else can. The elevated
-   double-click run, the VPN-menu branch and the `remove-pins` confirmation are
-   not driven through a real console; the VPN flag is still asserted statically.
-   A second broken-entry-point report would decide whether to add a console
-   driver for those paths.
+1. **The real UAC consent dialog and an elevated double-click are still manual.**
+   1.12.0 drives the real `.bat` files through `cmd` for the VPN menu choices 1
+   and 2, `remove-pins.bat` with and without a pin block, a declined elevation
+   prompt (with `fltmc`/`powershell` stubbed) and the script's refusal of a
+   system hosts write without administrator rights; the version and
+   missing-`.ps1` paths stay covered too. A headless run cannot answer the
+   Windows UAC dialog or observe the second elevated process, so those stay a
+   manual check: confirm that double-clicking `fix-discord-media.bat` raises the
+   UAC prompt, clicking Yes opens the elevated run, and declining it prints
+   `Administrator rights were declined.` and changes nothing.
 
 ## Documentation
 
