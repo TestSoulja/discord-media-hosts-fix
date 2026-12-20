@@ -2233,7 +2233,9 @@ if ($needFix) {
         # One more control probe when the value is not known yet (hosts-only run,
         # or the config loop never ran), so the verdict names the real culprit.
         if (-not $controlState) { $controlState = Test-ControlHost }
-        $bypassActive = $bypassUp -or (Test-Winws)
+        $winwsRunning = Test-Winws
+        $bypassActive = $winwsRunning -or ($bypassUp -and -not $DryRun)
+        $dryRunNoBypass = $DryRun -and -not $winwsRunning -and [bool]$zapretConfig
 
         Write-Step ''
         Write-Step 'No address answered.' 'Red'
@@ -2312,7 +2314,13 @@ if ($needFix) {
         }
         else {
             $summaryNext = 'try another zapret config (-ShowConfigs), then a split tunnel or a proxy for Discord'
-            if ($controlState -eq 'ok') {
+            if ($dryRunNoBypass) {
+                $cfgLeaf = Split-Path -Leaf $zapretConfig
+                $summaryNext = ("run this file without -DryRun so it can start and test {0}; then use split tunneling or a proxy for Discord" -f $cfgLeaf)
+                Write-Step ("The bypass was not started in this dry run - a real run would try {0}." -f $cfgLeaf) 'Yellow'
+                Write-Step 'So this result says nothing about whether the config works.' 'Yellow'
+            }
+            elseif ($controlState -eq 'ok') {
                 Write-Step 'Discord itself loads through the bypass, but every connection to' 'Yellow'
                 Write-Step 'media.discordapp.net is cut off. The block is on the media hosts by name,' 'Yellow'
                 Write-Step 'not on the address, so changing addresses cannot fix it.' 'Yellow'
@@ -2336,13 +2344,19 @@ if ($needFix) {
 
             Write-Step ''
             Write-Step 'Next steps, easiest first:' 'Cyan'
-            if ($allConfigsTried) {
-                Write-Step '  1. every config was already tried - update zapret to a newer build, then run this file again' 'Cyan'
+            if ($dryRunNoBypass) {
+                Write-Step ("  1. run this file without -DryRun so it can start and test {0}" -f (Split-Path -Leaf $zapretConfig)) 'Cyan'
+                Write-Step '  2. a VPN with split tunneling for Discord, or a proxy for Discord' 'Cyan'
             }
             else {
-                Write-Step '  1. another zapret config: -ShowConfigs, then -Config "general (ALT...).bat"' 'Cyan'
+                if ($allConfigsTried) {
+                    Write-Step '  1. every config was already tried - update zapret to a newer build, then run this file again' 'Cyan'
+                }
+                else {
+                    Write-Step '  1. another zapret config: -ShowConfigs, then -Config "general (ALT...).bat"' 'Cyan'
+                }
+                Write-Step '  2. a VPN with split tunneling for Discord, or a proxy for Discord' 'Cyan'
             }
-            Write-Step '  2. a VPN with split tunneling for Discord, or a proxy for Discord' 'Cyan'
 
             if ($tcpTarget) {
                 if ($controlState -eq 'ok') {
@@ -2363,10 +2377,16 @@ if ($needFix) {
             Write-Step ("Last started config: {0}. If other sites got slower, start your usual one." -f (Split-Path -Leaf $lastStarted)) 'Gray'
         }
         Write-Diagnostics -Diag $diag -VpnState $vpnState
+        $stillBrokenText = 'the Discord media hosts are still blocked'
+        if ($dryRunNoBypass) { $stillBrokenText = 'no Discord media address answered during this dry run' }
         Write-Summary -Diag $diag -VpnState $vpnState `
             -HostsState 'unchanged - no dead address was pinned' `
-            -StillBroken 'the Discord media hosts are still blocked' `
+            -StillBroken $stillBrokenText `
             -NextStep $summaryNext
+        if ($dryRunNoBypass) {
+            Write-Finish 'Done (dry run) - nothing was changed.' 'Cyan' 'done'
+            exit 0
+        }
         Write-Finish 'Stopped - see Next step above.' 'Red' 'stopped'
         exit 2
     }

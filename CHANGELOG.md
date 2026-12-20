@@ -39,6 +39,15 @@ command, so the released archive is byte-identical to a local rebuild.
   a system hosts write without administrator rights. The Windows UAC dialog
   itself and an elevated double-click remain a manual check (see `BACKLOG.md`).
 
+### Fixed
+
+- **Dry-run verdict on an unstarted bypass.** A `-DryRun` with no live address
+  and no running `winws` no longer says the bypass is running or blames the
+  current config: it says the bypass was not started, names the config a real
+  run would try, avoids the `another zapret config` advice, and ends with
+  `Done (dry run) - nothing was changed.` (exit `0`). A real run and a dry run
+  with zapret already running keep the existing verdict.
+
 ### Changed
 
 - **Old curl builds get a bounded one-by-one probe queue.** Without

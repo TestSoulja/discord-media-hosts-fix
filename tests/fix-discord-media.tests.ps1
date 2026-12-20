@@ -1452,6 +1452,57 @@ Check 'layout: dry run sees a running winws2 as zapret already running' `
     ($r.Exit -eq 0 -and (Has $r 'zapret is already running (winws2)')) `
     ("exit=$($r.Exit)")
 
+# ---------- dry run: an unstarted bypass must not be blamed ----------
+# A clean zapret folder (general.bat + bin\winws2.exe), no winws process, no
+# live address, and Discord itself fails: the old verdict called the never
+# started bypass "running" and advised another config. The dry run must say the
+# bypass was not started, name the config a real run would try, and leave hosts
+# alone. The marker general.bat writes proves nothing was launched.
+$dryControlStub = @'
+function Test-ControlHost { param([string]$HostName = 'discord.com', [int]$TimeoutSec = 8) return 'fail' }
+function Get-BlockDiagnosis { param([string[]]$Addresses, [int]$TimeoutMs = 6000) return 'name|162.159.141.232' }
+'@
+$dryNoWinwsDir = Join-Path $testRoot 'dry-run-no-winws'
+New-Item -ItemType Directory -Path (Join-Path $dryNoWinwsDir 'bin') -Force | Out-Null
+$dryMarker = Join-Path $dryNoWinwsDir 'started.txt'
+Set-Content -LiteralPath (Join-Path $dryNoWinwsDir 'general.bat') `
+    -Value @('@echo off', 'echo started> "%~dp0started.txt"') -Encoding ASCII
+Set-Content -LiteralPath (Join-Path $dryNoWinwsDir 'bin\winws2.exe') -Value '' -Encoding ASCII
+$dryNoWinws = New-Variant -Name 'dry-run-no-winws' -FakeProbes -RealProbes -Runner '@()' `
+    -ExtraStubs $dryControlStub -WinwsAfterStart -StartMarker $dryMarker
+New-HostsFile $hosts $plainHosts
+$before = File-Hash $hosts
+$r = Invoke-Script $dryNoWinws @('-ZapretDir', $dryNoWinwsDir, '-HostsFile', $hosts, '-IgnoreVpn', '-DryRun', '-NoRestart')
+Check 'dry run: an unstarted bypass is not called running or blamed' `
+    ($r.Exit -eq 0 -and
+     (Last-NonEmptyLine $r.Lines) -eq 'Done (dry run) - nothing was changed.' -and
+     (Has $r 'Dry run: would start general.bat and probe through it.') -and
+     (Has $r 'The bypass was not started in this dry run - a real run would try general.bat.') -and
+     (Has $r 'So this result says nothing about whether the config works.') -and
+     -not (Has $r 'running bypass') -and
+     -not (Has $r 'config that is running') -and
+     -not (Has $r 'The addresses answer') -and
+     -not (Has $r 'another zapret config')) `
+    ("exit=$($r.Exit) " + (($r.Lines | Where-Object { $_ -match 'bypass|addresses answer|another zapret|Done' }) -join ' | '))
+Check 'dry run: an unstarted bypass is not launched and hosts stays unchanged' `
+    (-not (Test-Path -LiteralPath $dryMarker) -and
+     -not (Has $r 'Starting the bypass:') -and
+     (File-Hash $hosts) -eq $before) `
+    ("marker=$(Test-Path -LiteralPath $dryMarker) hash=$((File-Hash $hosts) -eq $before)")
+
+# The same failed probe in a real run with a running winws keeps the old verdict.
+$realControlDir = New-FakeZapret -Name 'real-control-zapret' -ExePaths @('bin\winws2.exe')
+$realControl = New-Variant -Name 'real-control-running' -FakeProbes -RealProbes -Runner '@()' `
+    -ExtraStubs $dryControlStub -ZapretProcesses @('winws2')
+New-HostsFile $hosts $plainHosts
+$r = Invoke-Script $realControl @('-ZapretDir', $realControlDir, '-HostsFile', $hosts, '-IgnoreVpn', '-NoRestart')
+Check 'zapret: a real run with a running winws keeps the running-bypass verdict' `
+    ($r.Exit -eq 2 -and
+     (Has $r 'The addresses answer, but Discord does not load through the running bypass') -and
+     (Has $r 'config that is running') -and
+     -not (Has $r 'The bypass was not started')) `
+    ("exit=$($r.Exit) " + (($r.Lines | Where-Object { $_ -match 'bypass|config that is running' }) -join ' | '))
+
 $unknownDir = New-FakeZapret -Name 'layout-unknown' -ExePaths @('bin\winws3.exe')
 New-HostsFile $hosts $plainHosts
 $before = File-Hash $hosts
