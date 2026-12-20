@@ -26,6 +26,15 @@ and naming the failing address.
    manual check: confirm that double-clicking `fix-discord-media.bat` raises the
    UAC prompt, clicking Yes opens the elevated run, and declining it prints
    `Administrator rights were declined.` and changes nothing.
+2. **Config selection, diagnostics and isolation are covered by the stubbed
+   suite.** `LOCALAPPDATA`/`APPDATA` are redirected inside the test root so the
+   real user `last-config.txt` is only compared before and after; config
+   selection and sweep (`-ShowConfigs`, `-Config`, `-MaxConfigs`, remembering
+   the working config, early stop on blackhole, `-RestartZapret`, `-Prompt`,
+   fallback for a missing saved name), the diagnostics scenarios (system proxy,
+   answering IPv6, unavailable DoH, hosts write exception, split tunneling) and
+   the real `.bat` paths above are all exercised offline. What remains manual is
+   the live `winws2`/UAC part, not these branches.
 
 ## Documentation
 

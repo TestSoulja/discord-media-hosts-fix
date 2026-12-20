@@ -10,12 +10,6 @@
 
 Скрипт проверяет, что трафик не уходит в VPN, поднимает ваш конфиг zapret (если `winws2.exe` или `winws.exe` не запущен), при необходимости сам перезапускает его со следующим конфигом — перебирая все найденные в папке конфиги, пока один не заработает, — параллельно проверяет весь известный диапазон Cloudflare для медиа-CDN Discord и то, что резолвер сейчас выдаёт для `media.discordapp.net`, а если и диапазон, и резолвер ничего не дали — спрашивает DoH (`https://1.1.1.1/dns-query`) и проверяет только новые IPv4-ответы, оставляет только те адреса, что реально отвечают, прописывает их в `hosts` Windows — в отдельном помеченном блоке — и проверяет каждое имя и каждый записанный адрес через `hosts`. Потом перезапускает Discord, если ему есть что подхватить: изменились адреса или обход был запущен/сменён при уже открытом клиенте.
 
-Помогает и когда отвечает меньшинство диапазона, и когда закреплённые адреса сдвинулись: проверяются весь известный диапазон и ответы резолвера. Не помогает, когда не отвечает ни один адрес или TLS рвётся по имени, — тогда скрипт называет причину и ничего не пишет.
-
-Что видно в консоли во время проверки адресов. Если `curl` старше 7.66, скрипт пишет `this curl has no --parallel - checking one address at a time (slower)` и проверяет список по одному адресу, но очередь ограничена: не больше 20 адресов по 6 с на первом проходе и 4 по 12 с на повторе (20 × 6 с + 4 × 12 с ≈ 168 с вместо 28 × 6 с + 12 × 12 с ≈ 312 с). Когда очередь обрезана, скрипт печатает `probe budget: checked X of Y addresses one by one, Z skipped`. `-ExtraIPs`, предпочтительные адреса и ответы резолвера остаются в этой очереди; параллельный путь не ограничивается. Если параллельный проход вернул меньше записей, чем получил адресов, он пишет `the parallel probe reported N of M addresses - at most six of the rest are retried one by one` и добивает по одному не больше шести пропущенных адресов, а не весь список. Обе строки — ход работы, а не ошибка: запуск продолжается с тем, что удалось проверить.
-
-Если весь список и повтор ничего не нашли, а `curl.exe` есть, скрипт спрашивает DoH (`https://1.1.1.1/dns-query`) для `media.discordapp.net`, оставляет только валидные IPv4-ответы, которые ещё не проверялись, и проверяет только их: печатает `DoH returned N new address(es) for media.discordapp.net - probing them.` или `DoH returned no new address for media.discordapp.net.` При успешной проверке hosts и при обычном проходе, который нашёл адрес, DoH не запрашивается; если и новые ответы не отвечают, скрипт по-прежнему выходит с кодом `2`.
-
 > **Это одноразовый фикс.** Запустить нужно один раз — и всё. Дальше запускайте zapret как раньше (`general.bat`, `service.bat` или ярлык) и открывайте Discord как обычно. Этот файл нужен снова только если картинки опять отвалились. Он **не** запускает Discord и **не** является ежедневным шагом. Подробнее — ниже, в разделе «Каждый день».
 
 ### Быстрый старт
@@ -104,7 +98,7 @@ fix-discord-media.bat -ZapretDir "C:\путь\к\zapret"
 
 ### Почему одного zapret не хватает
 
-В части сетей эти хосты блокируются **по IP назначения**, а не по имени:
+В части сетей медиа-CDN Discord (`media.discordapp.net`, `images-ext-1/2.discordapp.net` и `cdn.discordapp.com` для вложений) блокируется **по IP назначения**, а не по имени. Диагностическая картина:
 
 ```
 TCP 443 до 162.159.128.232        -> соединение есть
@@ -113,9 +107,30 @@ TLS с SNI example.org             -> таймаут
 TLS 1.2 / HTTP 1.1                -> таймаут
 ```
 
-TCP-хендшейк проходит, а дальше соединение умирает с **любым** доменом и **любой** версией протокола. Значит блок не по SNI, и обход DPI (fake, split, multisplit) тут бессилен: и настоящий, и поддельный пакеты летят на заблокированный адрес. DNS и DoH тоже не спасают — резолверы отдают тот же мёртвый набор.
+TCP-хендшейк проходит, а дальше соединение умирает с **любым** доменом и **любой** версией протокола. Значит блок не по SNI, и обход DPI (fake, split, multisplit, fooling) тут бессилен: и настоящий, и поддельный пакеты летят на заблокированный адрес. DNS и DoH тоже не спасают — резолверы отдают тот же мёртвый набор.
 
 Работает только **другой адрес** того же CDN. Именно его и закрепляет скрипт, а zapret запускается первым: с работающим обходом отвечает гораздо большая часть диапазона Cloudflare, и есть из чего выбирать.
+
+### Что делает скрипт
+
+1. Отказывается работать, если VPN или TUN-туннель несёт маршрут по умолчанию (код выхода `3`): закреплённые адреса через туннель недоступны, и чинить там нечего. При запуске через `.bat` вместо отказа предлагает выбор — остановиться без VPN или продолжить с включённым VPN (см. [Когда продолжать с включённым VPN точно не помешает](#когда-продолжать-с-включённым-vpn-точно-не-помешает)).
+2. Читает конфиги (`general.bat`, `general (ALT11).bat`, …) из папки, где лежит сам.
+3. Запускает запомненный конфиг (или `general.bat`), ждёт процесс обхода (`winws2.exe` на zapret 2.0.0, `winws.exe` на старых сборках), затем несколько секунд, чтобы WinDivert успел подключиться до первой проверки.
+4. Проверяет четыре стартовых адреса `media.discordapp.net` через обход. Если они отвечают, конфиг остаётся.
+5. Если не отвечают, задаёт контрольный вопрос — грузится ли `discord.com` через этот обход вообще — и называет, что из двух: режут только медиа-хосты или обход не побеждает DPI. Затем останавливает обход, запускает следующий конфиг и повторяет — по всем конфигам в папке. Когда TCP 443 вообще не соединяется, никакой desync не поможет, и перебор прекращается.
+6. Проверяет четыре медиа-хоста Discord, включая `cdn.discordapp.com` для вложений, по каждому адресу: A-записи запрашиваются напрямую (не через `hosts`), и каждый адрес запрашивается отдельно через `--resolve` с таймаутом 3 с на соединение и 4 с всего. Вердикт — «все / часть / ни один», поэтому порядок ответов DNS его не переворачивает: все ответили → ничего не пиним; часть → пиним ровно ответившие и называем молчащие; ни один → ничего не пиним и называем следующий шаг. Устаревший пин (мёртвый тестовый адрес, адрес, который больше не отвечает) удаляется, даже если сам хост отвечает.
+7. Проверяет весь известный диапазон Cloudflare для медиа-CDN Discord параллельно, плюс то, что резолвер выдаёт для `media.discordapp.net`, и оставляет адреса, которые отвечают. Резолвер спрашивается тоже, поэтому прогон восстанавливается и когда закреплённые адреса сдвинулись. Сеть, где отвечает лишь меньшинство, всё равно заканчивается пинами. Если ничего не отвечает, первые двенадцать адресов повторяются с удвоенным таймаутом. Измерено дважды в сети, где не отвечал ни один адрес: 57–58 секунд всего, из них 48 — два прохода проверки, два процесса `curl --parallel`, никогда не по одному на адрес. Сборка старше 7.66 печатает `this curl has no --parallel - checking one address at a time (slower)` и проверяет список по одному адресу, с ограниченной очередью: не больше 20 адресов по 6 с на первом проходе и 4 по 12 с на повторе (20 × 6 с + 4 × 12 с ≈ 168 с вместо 28 × 6 с + 12 × 12 с ≈ 312 с). Когда очередь обрезана, скрипт печатает `probe budget: checked X of Y addresses one by one, Z skipped`. `-ExtraIPs`, предпочтительные адреса и ответы резолвера остаются внутри очереди; параллельный путь не ограничен. Если параллельный проход вернул меньше записей, чем получил адресов, скрипт пишет `the parallel probe reported N of M addresses - at most six of the rest are retried one by one` и проверяет по одному не больше шести пропущенных адресов — сломанный батч больше не превращается в минуты отдельных процессов. Обе строки — ход работы на консоли, а не ошибка: запуск продолжается с тем, что удалось получить. Если весь список и повтор ничего не нашли, а `curl.exe` есть, скрипт спрашивает DoH (`https://1.1.1.1/dns-query`) для `media.discordapp.net`, оставляет валидные IPv4-ответы, которые ещё не проверялись, и проверяет только их: печатает `DoH returned N new address(es) for media.discordapp.net - probing them.` или `DoH returned no new address for media.discordapp.net.` DoH не запрашивается, когда обычный проход нашёл адрес или `hosts` уже здоров; если и новый ответ не отвечает, прогон по-прежнему выходит с кодом `2`.
+8. Пишет их в `hosts`, по строке на хост и адрес — до 16 строк, когда четыре адреса отвечают для всех четырёх хостов. Адреса сортируются по IP, чтобы один и тот же набор всегда давал один и тот же текст. У каждого хоста своё решение: хост, который отвечает нормально, не пинится, а `cdn.discordapp.com` пинится только если сам не отвечает нормально и для него отвечает альтернативный адрес. Повторный запуск с тем же ответом говорит `the address list is already correct`, ничего не пишет, не делает бэкап и не перезапускает Discord. После записи каждое закреплённое имя запрашивается через `hosts` по пути `/attachments/0/0/probe.png`, а затем каждый закреплённый адрес — отдельно через `--resolve`: прогон считается успешным, только если имя резолвится и каждый закреплённый узел его обслуживает. На этом пути узел считается обслуживающим имя только при HTTP 2xx/3xx/4xx, кроме `403`/`421`; `403`/`421` — отказ, 5xx — серверная ошибка, всё остальное — нет ответа. При ошибке скрипт называет хост и, для отдельного адреса, адрес (`name via ip (...)`), оставляет блок в `hosts` и выходит с кодом `1`.
+9. Сбрасывает DNS-кэш. Перезапускает клиент Discord, который был запущен (Stable / PTB / Canary / Development), если `hosts` изменился или обход был запущен/заменён; незапущенный клиент никогда не стартует. `-RestartDiscord` заставляет перезапустить, `-NoRestartDiscord` отключает перезапуск (`-NoRestart` — старое имя), `-NoLaunch` не трогает zapret.
+
+Если ни один адрес не ответил, ничего не пишется и скрипт выходит с кодом `2` — после того как назвал настоящую причину: по имени (Discord работает, режут только медиа-хосты), по конфигу (через обход не грузится даже `discord.com`) или по адресу (TCP 443 вообще не соединяется). Когда не соединяется вообще ничего, скрипт также проверяет, режут ли только порт 443, роняют ли сами адреса, убивают ли TLS-хендшейк или отказывает сама машина — четыре разные ситуации с четырьмя разными ответами. Каждая запись `hosts` перечитывается и проверяется, а затем каждое закреплённое имя и каждый закреплённый адрес запрашиваются через `hosts`: если защитный продукт вернул старый файл или закреплённый узел отказывает имени либо отвечает 5xx, скрипт так и говорит и выходит с кодом `1`, а не сообщает об успехе. Он никогда не пинит мёртвый адрес и никогда не правит конфиги zapret, списки или `service.bat`. Установленный службой Windows zapret никогда не убивается и не заменяется.
+
+### Требования
+
+- Сборка zapret (например, Flowseal / `zapret-discord-youtube`). zapret-discord-youtube 2.0.0 использует ядро zapret2: `bin\winws2.exe`, процесс `winws2`. Старые сборки (1.10.4 и раньше) используют `bin\winws.exe` или `winws.exe` в корне, процесс `winws`; поддерживаются оба варианта
+- Windows 10 1803+ или Windows 11, Windows PowerShell 5.1 (встроен)
+- `curl.exe` (встроен в Windows с 1803; если его нет, используется известный хороший список)
+- Права администратора — `.bat` запрашивает их сам
 
 ### Как пользоваться
 
@@ -143,7 +158,34 @@ fix-discord-media.bat -IgnoreVpn                          :: ответить «
 
 `-Force` — перепроверить и перепрописать, даже если всё уже работает. Если `curl.exe` в системе нет, только с `-Force` скрипт пропишет известный список — и прямо предупредит, что проверить его не смог.
 
+Параметры (передаются через `.bat` или вызовом `.ps1` из PowerShell с правами администратора):
+
+| Параметр | Значение |
+|---|---|
+| `-Remove` | удалить блок пинов и выйти |
+| `-Force` | перепроверить и перепрописать, даже если всё уже работает; когда `curl.exe` нет, также прописывает известный список и говорит, что результат не проверен |
+| `-DryRun` | показать итоговый `hosts`, ничего не менять |
+| `-NoRestart` | не перезапускать клиент Discord (старое имя `-NoRestartDiscord`) |
+| `-NoRestartDiscord` | не перезапускать клиент Discord |
+| `-NoLaunch` | не запускать, не останавливать и не заменять zapret; только проверить и пиннить `hosts` |
+| `-RestartDiscord` | перезапустить Discord, даже если ничего не менялось, и после `-Remove` (закрытый клиент не запускается) |
+| `-NoZapret` | не искать и не запускать zapret, только пиннить `hosts` |
+| `-IgnoreVpn` | то же, что ответ 2 на вопрос про VPN: продолжить, даже если VPN несёт маршрут по умолчанию (тогда прогон скажет, что всё измерено через туннель) |
+| `-ZapretDir <path>` | папка zapret (по умолчанию — папка, где лежит скрипт) |
+| `-Config <name>` | использовать только этот конфиг, без автопереключения, например `"general (ALT11).bat"` |
+| `-MaxConfigs <n>` | остановить автоматический перебор после `n` конфигов (по умолчанию — все) |
+| `-RestartZapret` | перезапустить обход, даже если он уже отвечает |
+| `-ShowConfigs` | показать список конфигов в папке zapret и выйти |
+| `-Prompt` | показать меню конфигов вместо автоматического выбора |
+| `-NoPrompt` | никогда не спрашивать: ни меню конфигов, ни вопроса про VPN |
+| `-HostsFile <path>` | другой файл `hosts` (для тестирования) |
+| `-Hosts <name...>` | имена хостов для пиннинга (по умолчанию четыре медиа-хоста Discord, включая `cdn.discordapp.com`) |
+| `-ExtraIPs <ip...>` | дополнительные IPv4-адреса-кандидаты, проверяемые первыми; принимается только IPv4, остальное останавливает запуск до проверок и записи `hosts` |
+| `-Version` | напечатать версию скрипта и выйти (права администратора не нужны) |
+
 `-ExtraIPs` принимает только IPv4-адреса (например, `-ExtraIPs 162.159.141.232`). IPv6-литерал или опечатка в списке останавливают запуск с кодом выхода `1` до любых проверок и записи `hosts`: скрипт перечисляет отклонённые значения, печатает `Stopped - nothing was changed.` и не меняет `hosts`.
+
+Если `-DryRun` не нашёл живого адреса, `curl.exe` есть, а `winws` не запущен и конфиг zapret найден, скрипт не утверждает, что обход работает: он пишет, что обход не запускался, называет конфиг, который попробовал бы настоящий запуск, и завершается строкой `Done (dry run) - nothing was changed.` (код выхода `0`).
 
 ### Когда продолжать с включённым VPN точно не помешает
 
@@ -168,7 +210,7 @@ fix-discord-media.bat -IgnoreVpn                          :: ответить «
 Configs to try: 12. Each check takes up to a minute,
 so let it run - the one that works is remembered for next time.
 
-Trying config 1 of 12: general.bat
+Trying config 1/12: general.bat - up to a minute
 Starting the bypass: general.bat
 This one works - keeping it.
 ```
@@ -217,6 +259,17 @@ This one works - keeping it.
 - не запускает Discord, если он был закрыт: клиент перезапускается не более одного раза за прогон и только если уже работал;
 - не пишет ничего, кроме `hosts` (и его бэкапов) и `%LOCALAPPDATA%\discord-media-hosts-fix\last-config.txt`; последний читается только при следующем ручном запуске.
 
+### Диагностика и итог
+
+Перед записью `hosts` скрипт снимает снимок для отчёта и печатает его в конце прогона — и при успехе, и при ошибке:
+
+- **DNS** — сравнивает ответ системного резолвера для `media.discordapp.net` с тем же вопросом через DoH (`https://1.1.1.1/dns-query`). Если DoH недоступен, так и пишет `DoH check unavailable; system answer: ...` и не называет DNS отравленным; расхождение (`system answers ...; DoH answers ...`) называется отдельно.
+- **IPv6** — проверяет AAAA-записи медиа-хостов и отвечает ли один из них на TCP 443. Отсутствие AAAA — не фактор; AAAA, который отвечает, — норма; AAAA, который не отвечает, даёт предупреждение, что Discord может сначала пробовать IPv6 и ждать таймаута.
+- **VPN/proxy** — называет состояние VPN и системный прокси (WinINET), если он включён.
+- **TLS** — называет локальный HTTPS-инспектор (например, антивирус), если сертификат сайта переподписан, или пишет, что перехвата не видно.
+
+Ничего из этого скрипт не «чинит»: DNS, IPv6 и прокси не меняются. В конце печатается блок `--- summary ---` с найденным (`Found`), судьбой `hosts`, тем, что ещё сломано (`Still broken`), и одним следующим шагом (`Next step`). Туннель, который просто поднят, но не несёт маршрут по умолчанию (split tunneling), не останавливает запуск — будет только пометка, и прогон продолжится.
+
 ### Ограничения
 
 - Адреса Cloudflare могут меняться — просто запустите файл ещё раз, он всё перепроверит.
@@ -224,8 +277,8 @@ This one works - keeping it.
 - Если сеть режет весь диапазон, `hosts` не спасёт: нужен туннель или прокси для Discord.
 - Если блок по имени, а не по адресу, пины тоже не лекарство: нужен другой конфиг zapret или туннель. Скрипт различает эти случаи и говорит, какой именно у вас.
 - Если режут только порт 443 (Cloudflare отвечает ещё на 2053, 2083, 2087 и 2096), помочь может локальный редирект `127.0.0.1:443 -> <адрес>:2053` — но это фоновый инструмент, а не этот одноразовый фикс. Скрипт прямо говорит, когда у вас именно такой случай.
-- Это не VPN и не сокрытие трафика, а локальная таблица адресов.
-- Закрепляются IPv4-адреса.
+- Это не VPN и не сокрытие трафика, а локальная таблица адресов; фикс действует для этих имён на этой машине.
+- Закрепляются IPv4-адреса; сети только с IPv6, где CDN резолвится по IPv6, вне области действия.
 
 ### Если не сработало
 
@@ -245,9 +298,10 @@ This one works - keeping it.
 - **«The addresses are in hosts, but the names do not answer through them»** — блок записан, но узлы за этими адресами не обслуживают медиа-хост Discord: `403`/`421` значит «узел ответил и отказал имени», `server error (HTTP 5xx)` — «узел ответил серверной ошибкой», «no answer» — «не ответил вовсе». Если имя через `hosts` отвечает, а отдельный записанный адрес — нет, проверка называет этот адрес (`name via ip (...)`). Блок остаётся в `hosts` (снять — `remove-pins.bat`), но прогон успехом не считается и выходит с кодом `1`: картинки были бы битыми. Запустите файл ещё раз — адреса меняются; если повторяется, значит записанные адреса не на пути: проверьте, что VPN выключен и обход запущен.
 - **«fix-discord-media.ps1 is missing next to this file»** — архив распаковали без него или антивирус унёс скрипт в карантин после распаковки. Восстановите файл из карантина (или распакуйте архив заново) и запустите `.bat` снова: один `.bat` ничего не сделает.
 - **«The bypass process (winws.exe or winws2.exe) did not appear … The file itself is gone»** — антивирус удалил бинарник. Восстановите бандл zapret или разрешите его папку, затем запустите снова. Если бинарник на месте, а обход так и не стартует, антивирус может блокировать драйвер WinDivert, который тот загружает. Напрямую скрипт этого не видит: он видит только, что процесс обхода не появился или что соединения отвергаются. Посмотрите в логе антивируса блокировку драйвера, разрешите её и запустите файл снова.
-- **«All Discord media hosts answer — the pins are fine, hosts left as is»** — скрипт проверил все четыре хоста через работающий обход, каждый ответил, поэтому `hosts` он намеренно не трогал. Это нормальное состояние при втором и последующих запусках. Если в Discord картинки всё равно битые — закройте его полностью (включая иконку в трее) и откройте снова: работающий клиент держит старые адреса до перезапуска. Перепроверить и перепинить принудительно — запуск с `-Force`. При включённом VPN эта проверка тоже может пройти, хотя Discord будет ломаться. Если клиент открыт, скрипт теперь называет его и предлагает `-RestartDiscord` — перезапустит сам.
-- **«Could not write hosts»** — чаще всего Defender *Controlled folder access*: разрешите изменение на минуту.
+- **«All Discord media hosts answer - the pins are fine, hosts left as is»** — скрипт проверил все четыре хоста через работающий обход, каждый ответил, поэтому `hosts` он намеренно не трогал. Это нормальное состояние при втором и последующих запусках. Если в Discord картинки всё равно битые — закройте его полностью (включая иконку в трее) и откройте снова: работающий клиент держит старые адреса до перезапуска. Перепроверить и перепинить принудительно — запуск с `-Force`. При включённом VPN эта проверка тоже может пройти, хотя Discord будет ломаться. Если клиент открыт, скрипт теперь называет его и предлагает `-RestartDiscord` — перезапустит сам.
+- **«Could not write hosts»** — чаще всего Defender *Controlled folder access*: разрешите изменение на минуту или добавьте `powershell.exe` в разрешённые приложения.
 - **Блок записался, но картинок нет** — полностью закройте Discord (включая иконку в трее) и откройте снова либо запустите файл с `-RestartDiscord`.
+- **zapret уже запущен с другим конфигом** — если медиа через него отвечает, его не трогают; если нет, скрипт перезапускает его со следующим конфигом и перезапускает открытый Discord, чтобы тот переподключился через новый обход. `-RestartZapret` заставляет перезапустить обход, `-Config` закрепляет один конфиг.
 
 ### Версии и релизы
 
@@ -260,13 +314,17 @@ This one works - keeping it.
 - Опубликованный релиз не переписывается. Если он оказался сломан, его страница сохраняет файлы и получает предупреждение сверху, а исправление выходит патч-релизом и становится последним.
 - `build-release.ps1` создаёт `dist/discord-media-hosts-fix.zip`, `dist/SHA256SUMS` и `dist/release-notes.md` (сначала русский блок из `RELEASE_NOTES.ru.md`, затем английская секция из CHANGELOG). Скрипт проверяет синтаксис PowerShell, отказывается собирать при несовпадении тега с `$AppVersion`, требует, чтобы README и CHANGELOG называли эту версию, а `RELEASE_NOTES.ru.md` содержал блок этой версии, приводит переводы строк к CRLF и фиксирует timestamps в zip — один и тот же коммит, собранный одним и тем же Windows PowerShell, даёт байт-в-байт одинаковый архив. Оба workflow выполняют шаги сборки под Windows PowerShell — тем же рантаймом, что и команда выше.
 - Пуш тега запускает [`.github/workflows/release.yml`](.github/workflows/release.yml): сборка из отмеченного коммита этим же скриптом, создание GitHub-релиза с заметками из `dist/release-notes.md` (русский блок и английская секция CHANGELOG) и прикрепление архива вместе с `SHA256SUMS`. Вручную zip загружать не нужно, старый файл прикрепить невозможно.
-- [`.github/workflows/ci.yml`](.github/workflows/ci.yml) работает на каждый пуш в `main` и на пул-реквесты: собирает архив и прогоняет тесты из [`tests/fix-discord-media.tests.ps1`](tests/fix-discord-media.tests.ps1). Тесты гоняют настоящий скрипт на временных `hosts`-файлах, подменяя сеть, клиент Discord и права администратора, и покрывают ветку «пины в порядке», причины перезапуска, `-Remove`, остановку при VPN, BOM и read-only `hosts`, идемпотентность, бэкапы и dry-run. Настоящие входные `.bat` запускаются через `cmd` (путь `-Version`, путь без `.ps1`, выбор 1 и 2 в меню VPN, `remove-pins.bat` с блоком и без него и отказ в запросе прав), а скрипт проверяется на отказе записи системного `hosts` без прав администратора; сам диалог UAC и двойной клик с уже полученными правами остаются ручной проверкой. Ошибка разбора во входе валит набор. Локально: `powershell -ExecutionPolicy Bypass -File .\tests\fix-discord-media.tests.ps1`.
+- [`.github/workflows/ci.yml`](.github/workflows/ci.yml) работает на каждый пуш в `main` и на пул-реквесты: собирает архив и прогоняет тесты из [`tests/fix-discord-media.tests.ps1`](tests/fix-discord-media.tests.ps1). Тесты гоняют настоящий скрипт на временных `hosts`-файлах, подменяя сеть, клиент Discord и права администратора, изолируют `LOCALAPPDATA`/`APPDATA` внутри временного каталога (реальный `last-config.txt` пользователя не трогается) и покрывают ветку «пины в порядке», причины перезапуска, `-Remove`, остановку при VPN, BOM и read-only `hosts`, идемпотентность, бэкапы, dry-run, выбор и перебор конфигов (`-ShowConfigs`, `-Config`, `-MaxConfigs`, запоминание рабочего конфига, ранний выход при `blackhole`, `-RestartZapret`, `-Prompt` с неверным вводом, откат при отсутствующем сохранённом имени), а также сценарии диагностики (включённый системный прокси, отвечающий IPv6, недоступный DoH без ложного «DNS отравлен», ошибка записи `hosts` и split tunneling без default route). Настоящие входные `.bat` запускаются через `cmd` (путь `-Version`, путь без `.ps1`, выбор 1 и 2 в меню VPN, `remove-pins.bat` с блоком и без него и отказ в запросе прав), а скрипт проверяется на отказе записи системного `hosts` без прав администратора; сам диалог UAC и двойной клик с уже полученными правами остаются ручной проверкой. Ошибка разбора во входе валит набор. Локально: `powershell -ExecutionPolicy Bypass -File .\tests\fix-discord-media.tests.ps1`.
 - Порядок выпуска: поднять `$AppVersion` → обновить строку версии в README → добавить запись в CHANGELOG → коммит → тег `v<версия>` → пуш тега.
 - Запасной путь: `powershell -ExecutionPolicy Bypass -File .\build-release.ps1 -Tag v<версия>`, затем загрузить `dist/discord-media-hosts-fix.zip` и `dist/SHA256SUMS` в релиз.
 
 Текущий релиз — **v1.12.0**.
 
 Версия 1.10.0 не запускалась: незаэкранированная `)` в сообщении об отсутствующем `.ps1` закрывала блок `.bat`, и cmd отвергал весь файл (`then was unexpected at this time`). Если у вас 1.10.0 — замените её на 1.10.1. Страница 1.10.0 остаётся со своим архивом и предупреждением сверху; 1.10.1 — отдельный релиз, а не перезаливка.
+
+### Лицензия
+
+MIT. Делайте что хотите, гарантий нет. См. [LICENSE](LICENSE).
 
 ---
 
@@ -280,7 +338,7 @@ This one works - keeping it.
 
 One-click fix for the situation when you already run **zapret** (DPI bypass), but Discord still **does not load images** — "Failed to load image", empty avatars, no stickers, emoji or attachments, while text and voice work normally.
 
-The script checks that no VPN is carrying the traffic, starts your zapret config if it is not running, restarts it with the next config if media still does not answer, probes Cloudflare addresses that serve the Discord media CDN, keeps the ones that actually answer, pins them in the Windows `hosts` file inside a marked block, and restarts Discord.
+The script checks that no VPN is carrying the traffic, starts your zapret config if it is not running (and restarts it with the next config when media still does not answer, sweeping the configs found in the folder until one works), probes the whole known Cloudflare range for the Discord media CDN and whatever the resolver currently returns for `media.discordapp.net`, asks DoH (`https://1.1.1.1/dns-query`) and probes only new IPv4 answers when both the range and the resolver find nothing, keeps the addresses that actually answer, pins them in the Windows `hosts` file inside a marked block, checks every pinned name and every pinned address through `hosts`, and restarts Discord if it has something new to pick up: changed addresses or a bypass started/replaced while the client was already open.
 
 > **This is a one-time fix.** Run it once and you are done. After that, start zapret the way you always did — `general.bat`, `service.bat` or your shortcut — and open Discord normally. Run this file again only if images break again. It is **not** a Discord launcher and **not** an everyday step. The full explanation is in [Everyday use](#everyday-use--this-file-is-not-a-discord-launcher).
 
@@ -315,14 +373,14 @@ D:\zapret\
 **3. Run:** double-click `fix-discord-media.bat`.
 
 1. Windows asks for administrator rights — click **Yes**.
-2. Wait usually 1–3 minutes: it starts zapret, checks the media CDN, and switches to another config by itself if the first one does not get through. No questions.
-3. Discord restarts by itself if the pins changed. Images load.
+2. Wait usually 1–3 minutes (if `curl.exe` is older than 7.66, the probe runs one address at a time and takes longer): it starts zapret, checks the media CDN, and switches to another config by itself if the first one does not get through. No questions — the only exception is the choice when a VPN is on (see below).
+3. Discord restarts by itself if the pins changed or the bypass was started/replaced while the client was already open. Images load.
 
 While it works, the window title says `working`; at the end it says `done` (or `stopped`) and the last line is `Done - you can close this window.` Close the window only after that line.
 
 **That was the one-time part.** The pinned addresses stay in `hosts` after reboots. From now on start zapret the way you always did (`general.bat`, `service.bat`, or your shortcut) and open Discord normally. This file is only needed again when images break: it re-probes and re-pins. Keep the minimized zapret window open: closing it stops the bypass.
 
-If a VPN is on, the script stops before changing anything and tells you why — the pins cannot be reached through a tunnel. Turn the VPN off, or exclude `*.discordapp.net` from it.
+If a VPN is on, the script stops before changing anything and tells you why — the pins cannot be reached through a tunnel. Started from the `.bat`, it offers a choice — classic (turn the VPN off and run again) or continue with the VPN on; the second is harmless only if Discord bypasses the tunnel. See [When continuing with the VPN on is safe](#when-continuing-with-the-vpn-on-is-safe).
 
 #### Everyday use — this file is not a Discord launcher
 
@@ -424,7 +482,7 @@ Options (pass them through the `.bat` or call the `.ps1` from an elevated PowerS
 | `-DryRun` | print the resulting `hosts`, change nothing |
 | `-NoRestart` | do not restart the Discord client (old synonym of `-NoRestartDiscord`) |
 | `-NoRestartDiscord` | do not restart the Discord client |
-| `-NoLaunch` | do not start or restart zapret; check and pin hosts only |
+| `-NoLaunch` | do not start, stop or replace zapret; check and pin hosts only |
 | `-RestartDiscord` | restart the Discord client even when nothing changed, and after `-Remove` (a closed client is not launched) |
 | `-NoZapret` | do not look for or start zapret, only pin hosts |
 | `-IgnoreVpn` | same as answering 2 to the VPN question: continue even when a VPN carries the default route (the run then says everything was measured through the tunnel) |
@@ -441,6 +499,8 @@ Options (pass them through the `.bat` or call the `.ps1` from an elevated PowerS
 | `-Version` | print the script version and exit (no admin rights needed) |
 
 `-ExtraIPs` accepts only IPv4 addresses. An IPv6 literal or a typo in the list stops the run with exit code `1`, lists the rejected values, prints `Stopped - nothing was changed.`, and leaves `hosts` untouched.
+
+If `-DryRun` finds no live address, `curl.exe` is present, `winws` is not running and a zapret config was found, the script does not claim the bypass is active: it says the bypass was not started, names the config a real run would try, and finishes with `Done (dry run) - nothing was changed.` (exit code `0`).
 
 Typical cases:
 
@@ -478,7 +538,7 @@ Nothing to choose by hand: the script starts the config that worked last time, o
 Configs to try: 12. Each check takes up to a minute,
 so let it run - the one that works is remembered for next time.
 
-Trying config 1 of 12: general.bat
+Trying config 1/12: general.bat - up to a minute
 Starting the bypass: general.bat
 This one works - keeping it.
 ```
@@ -527,6 +587,17 @@ Safety details:
 - it is a one-shot run: **no service, no scheduled task, no autostart entry, no background process**. When the script exits, nothing of it keeps running, so it cannot reset, restart or re-pin anything on its own later;
 - the Discord client is restarted at most once per run, and only if it was already open: the script never launches a closed client and never touches it again afterwards;
 - nothing else is written: just `hosts` (plus its backups) and `%LOCALAPPDATA%\discord-media-hosts-fix\last-config.txt`, which is only read on the next manual run.
+
+### Diagnostics and the summary
+
+Before touching `hosts`, the script takes a report snapshot and prints it at the end of the run — on success and on failure:
+
+- **DNS** — compares the system resolver's answer for `media.discordapp.net` with the same question over DoH (`https://1.1.1.1/dns-query`). When DoH is unavailable it says `DoH check unavailable; system answer: ...` and does not call the DNS poisoned; a mismatch (`system answers ...; DoH answers ...`) is named as such.
+- **IPv6** — checks the media hosts' AAAA records and whether one of them accepts TCP 443. No AAAA record is not a factor; an AAAA that answers is fine; an AAAA that does not answer warns that Discord may try IPv6 first and wait for a timeout.
+- **VPN/proxy** — names the VPN state and the WinINET system proxy when one is enabled.
+- **TLS** — names a local HTTPS inspector (for example an antivirus) when the certificate is re-signed, or says no interception was seen.
+
+None of this is "fixed": DNS, IPv6 and the proxy are never changed. The closing `--- summary ---` block states what was found (`Found`), what happened to `hosts`, what is still broken (`Still broken`), and one next step (`Next step`). A tunnel that is up but does not carry the default route (split tunneling) does not stop the run — it only gets a note and the run continues.
 
 ### Limitations
 
@@ -586,7 +657,7 @@ This is a versioned project, not a loose set of scripts.
 - A published release is never rewritten. If one turns out broken, its page keeps its files and gets a warning at the top, and a patch release becomes the latest.
 - `build-release.ps1` writes `dist/discord-media-hosts-fix.zip`, `dist/SHA256SUMS` and `dist/release-notes.md` (the Russian block from `RELEASE_NOTES.ru.md` first, then the English CHANGELOG section). It checks the PowerShell syntax, refuses a tag that does not match `$AppVersion`, requires README and CHANGELOG to name the version and `RELEASE_NOTES.ru.md` to have a block for it, normalises CRLF and fixes the zip timestamps, so the same commit built with the same Windows PowerShell gives a byte-identical archive. Both workflows run its steps under Windows PowerShell, the same runtime as the command above.
 - Pushing the tag runs [`.github/workflows/release.yml`](.github/workflows/release.yml): it builds from the tagged commit with that script, creates the GitHub release with the notes from `dist/release-notes.md` (Russian block plus the English CHANGELOG section) and attaches the archive plus `SHA256SUMS`. No manual zip upload, no stale file.
-- [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on every push to `main` and on pull requests: it builds the archive and runs the test suite in [`tests/fix-discord-media.tests.ps1`](tests/fix-discord-media.tests.ps1). That suite drives the real script against temporary `hosts` files with the network, the Discord client and admin rights stubbed out, and covers the pins-fine branch, restart reasons, `-Remove`, VPN stop, BOM and read-only `hosts`, idempotency, backups and dry runs. The real `.bat` entry points are started through `cmd` (the version path, the missing-`.ps1` path, the VPN menu choices 1 and 2, `remove-pins.bat` with and without a block, and a declined elevation prompt), and the script is driven for its refusal to write the system `hosts` without administrator rights; the UAC consent dialog itself and an elevated double-click remain a manual check. A parse error in the entry point fails the suite. Run it locally with `powershell -ExecutionPolicy Bypass -File .\tests\fix-discord-media.tests.ps1`.
+- [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on every push to `main` and on pull requests: it builds the archive and runs the test suite in [`tests/fix-discord-media.tests.ps1`](tests/fix-discord-media.tests.ps1). That suite drives the real script against temporary `hosts` files with the network, the Discord client and admin rights stubbed out, isolates `LOCALAPPDATA`/`APPDATA` inside the temporary test root (the real user `last-config.txt` is untouched), and covers the pins-fine branch, restart reasons, `-Remove`, VPN stop, BOM and read-only `hosts`, idempotency, backups, dry runs, config selection and sweep (`-ShowConfigs`, `-Config`, `-MaxConfigs`, remembering the working config, early stop on a blackhole, `-RestartZapret`, `-Prompt` with bad input, fallback for a missing saved name), and the diagnostics scenarios (enabled system proxy named, answering IPv6, unavailable DoH without a false "poisoned DNS", hosts write exception, split tunneling without a default route). The real `.bat` entry points are started through `cmd` (the version path, the missing-`.ps1` path, the VPN menu choices 1 and 2, `remove-pins.bat` with and without a block, and a declined elevation prompt), and the script is driven for its refusal to write the system `hosts` without administrator rights; the UAC consent dialog itself and an elevated double-click remain a manual check. A parse error in the entry point fails the suite. Run it locally with `powershell -ExecutionPolicy Bypass -File .\tests\fix-discord-media.tests.ps1`.
 - Release checklist: bump `$AppVersion` → update the version line in README → add a CHANGELOG entry → commit → tag `v<version>` → push the tag.
 - Manual fallback: `powershell -ExecutionPolicy Bypass -File .\build-release.ps1 -Tag v<version>`, then upload `dist/discord-media-hosts-fix.zip` and `dist/SHA256SUMS` to the release.
 
