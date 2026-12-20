@@ -7,14 +7,16 @@
 
     dist/discord-media-hosts-fix.zip
     dist/SHA256SUMS
-    dist/release-notes.md   (the CHANGELOG section for this version)
+    dist/release-notes.md   (the Russian block from RELEASE_NOTES.ru.md,
+                             then the English CHANGELOG section for this version)
 
   The build is reproducible on purpose: shipped files are written with CRLF,
   the .ps1 keeps its UTF-8 BOM (the .bat files stay ASCII), zip timestamps are
   fixed, and the file list is explicit. The script
   also refuses to build when the tag does not match $AppVersion, when the
-  PowerShell syntax is broken, or when README/CHANGELOG still name another
-  version - so a release cannot ship stale files.
+  PowerShell syntax is broken, when README/CHANGELOG still name another
+  version, or when RELEASE_NOTES.ru.md has no block for this version - so a
+  release cannot ship stale or English-only notes.
 
   Usage:
     powershell -ExecutionPolicy Bypass -File .\build-release.ps1
@@ -41,6 +43,7 @@ $shipped = @('fix-discord-media.bat', 'fix-discord-media.ps1', 'remove-pins.bat'
 $ps1Path = Join-Path $root 'fix-discord-media.ps1'
 $readmePath = Join-Path $root 'README.md'
 $changelogPath = Join-Path $root 'CHANGELOG.md'
+$ruNotesPath = Join-Path $root 'RELEASE_NOTES.ru.md'
 
 # ---------- the version comes from the script itself ----------
 $ps1Text = [IO.File]::ReadAllText($ps1Path)
@@ -69,7 +72,8 @@ if ($parseErrors -and $parseErrors.Count -gt 0) {
 # ---------- docs must already name this version ----------
 $readme = [IO.File]::ReadAllText($readmePath, [Text.Encoding]::UTF8)
 $required = @(
-    "**Version $version**"
+    "**Version $version**",
+    "**Версия $version**"
 )
 foreach ($needle in $required) {
     if (-not $readme.Contains($needle)) {
@@ -91,6 +95,23 @@ if (-not $sectionMatch.Success) {
     throw ("CHANGELOG.md has no '## [{0}]' section." -f $version)
 }
 $section = $sectionMatch.Value.TrimEnd()
+
+# The Russian release block comes first in release notes (owner decision
+# 2026-12-20); CHANGELOG.md stays English and goes below it. No block for this
+# version means no release: stale or English-only notes must not ship.
+if (-not (Test-Path -LiteralPath $ruNotesPath)) {
+    throw 'RELEASE_NOTES.ru.md is missing.'
+}
+$ruNotes = [IO.File]::ReadAllText($ruNotesPath, [Text.Encoding]::UTF8)
+$ruPattern = '(?ms)^## ' + [regex]::Escape($version) + '\r?\n(?<body>.*?)(?=^## |\z)'
+$ruMatch = [regex]::Match($ruNotes, $ruPattern)
+if (-not $ruMatch.Success) {
+    throw ("RELEASE_NOTES.ru.md has no '## {0}' section." -f $version)
+}
+$ruBody = $ruMatch.Groups['body'].Value.Trim()
+if (-not $ruBody) {
+    throw ("RELEASE_NOTES.ru.md has an empty '## {0}' section." -f $version)
+}
 
 # ---------- build the archive ----------
 $outDirFull = [IO.Path]::GetFullPath($OutDir)
@@ -170,6 +191,12 @@ $sumsPath = Join-Path $outDirFull 'SHA256SUMS'
 
 # ---------- release notes ----------
 $noteLines = New-Object System.Collections.Generic.List[string]
+$noteLines.Add('## Русский')
+$noteLines.Add('')
+foreach ($line in ($ruBody -split "`r?`n")) { $noteLines.Add($line) }
+$noteLines.Add('')
+$noteLines.Add('---')
+$noteLines.Add('')
 $noteLines.Add($section)
 $noteLines.Add('')
 $noteLines.Add('---')

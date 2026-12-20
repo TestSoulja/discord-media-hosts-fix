@@ -397,6 +397,40 @@ function Count-Lines {
     return @($text -split "`r?`n" | Where-Object { $_ -match $Pattern }).Count
 }
 
+# GitHub-style heading slug: lowercase, drop punctuation, spaces become hyphens.
+function Get-MarkdownHeadingSlug {
+    param([string]$Text)
+    $slug = $Text.Trim().ToLowerInvariant()
+    $slug = $slug -replace '[^\p{L}\p{Nd}_ -]', ''
+    $slug = $slug -replace ' ', '-'
+    return $slug
+}
+
+# Headings outside fenced code blocks, with 1-based line numbers, so the tests
+# can assert language order and that every in-page anchor has a target.
+function Get-MarkdownHeadings {
+    param([string]$Text)
+    $headings = New-Object System.Collections.Generic.List[object]
+    $inFence = $false
+    $lineNo = 0
+    foreach ($line in ($Text -split "`r?`n")) {
+        $lineNo++
+        if ($line -match '^\s*```') { $inFence = -not $inFence; continue }
+        if ($inFence) { continue }
+        if ($line -match '^(#{1,6})\s+(.*?)\s*$') {
+            $level = $matches[1].Length
+            $title = $matches[2]
+            $headings.Add([pscustomobject]@{
+                Line = $lineNo
+                Level = $level
+                Text = $title
+                Slug = (Get-MarkdownHeadingSlug $title)
+            })
+        }
+    }
+    return $headings
+}
+
 $hosts = Join-Path $testRoot 'hosts.txt'
 $plainHosts = "127.0.0.1 localhost`r`n::1 localhost`r`n"
 
@@ -473,8 +507,92 @@ Check 'static: the .bat enables the VPN menu before the run' `
 $appVersion = [regex]::Match($src, '(?m)^\$AppVersion = ''([0-9]+\.[0-9]+\.[0-9]+)''').Groups[1].Value
 Check 'static: AppVersion is a semver' ($appVersion -match '^\d+\.\d+\.\d+$') $appVersion
 Check 'static: README names the version' ($readme.Contains("**Version $appVersion**")) $appVersion
+
+# User-facing documentation is Russian first, English below (owner decision
+# 2026-12-20). The checks below keep that order, verify both language blocks
+# name the version, and make sure every in-page anchor resolves.
+$readmeHeadings = @(Get-MarkdownHeadings $readme)
+$readmeLines = @($readme -split "`r?`n")
+$h1Headings = @($readmeHeadings | Where-Object { $_.Level -eq 1 })
+$ruSections = @($readmeHeadings | Where-Object { $_.Level -eq 2 -and $_.Text -match '^[\u0400-\u04FF]+$' })
+$enSections = @($readmeHeadings | Where-Object { $_.Level -eq 2 -and $_.Text -eq 'English' })
+$ruFirstOk = ($h1Headings.Count -eq 1 -and $h1Headings[0].Line -eq 1 -and
+    $h1Headings[0].Text -match '[\u0400-\u04FF]' -and
+    $ruSections.Count -eq 1 -and $enSections.Count -eq 1 -and
+    $ruSections[0].Line -lt $enSections[0].Line)
+Check 'readme: Russian header and section come before English' $ruFirstOk `
+    ("h1={0} ru={1} en={2}" -f $h1Headings.Count, $ruSections.Count, $enSections.Count)
+
+$enLine = if ($enSections.Count -eq 1) { $enSections[0].Line } else { 0 }
+$ruVersion = [regex]::IsMatch($readme, '(?m)^\*\*[^\r\n*]*[\u0400-\u04FF][^\r\n*]*\s+' + [regex]::Escape($appVersion) + '\*\*')
+$enVersion = $readme.Contains("**Version $appVersion**")
+$markerLines = @()
+for ($i = 0; $i -lt $readmeLines.Count; $i++) {
+    if ($readmeLines[$i].Contains("**v$appVersion**")) { $markerLines += ($i + 1) }
+}
+$ruMarkerOk = @($markerLines | Where-Object { $_ -lt $enLine }).Count -eq 1
+$enMarkerOk = @($markerLines | Where-Object { $_ -gt $enLine }).Count -eq 1
+Check 'readme: version is named in both language sections' `
+    ($ruVersion -and $enVersion -and $ruMarkerOk -and $enMarkerOk -and $enLine -gt 0) `
+    ("ruVersion=$ruVersion enVersion=$enVersion markers=$($markerLines -join ',') enLine=$enLine")
+
+$anchorTargets = @()
+foreach ($m in [regex]::Matches($readme, '\]\(#([^)]+)\)')) { $anchorTargets += $m.Groups[1].Value }
+$readmeSlugs = @($readmeHeadings | ForEach-Object { $_.Slug })
+$brokenAnchors = @($anchorTargets | Where-Object { $readmeSlugs -notcontains $_ })
+Check 'readme: every in-page anchor resolves to a heading' `
+    ($anchorTargets.Count -ge 8 -and $brokenAnchors.Count -eq 0) `
+    ("links={0} broken={1}" -f $anchorTargets.Count, ($brokenAnchors -join ', '))
+
 $changelog = [IO.File]::ReadAllText((Join-Path $root 'CHANGELOG.md'), [Text.Encoding]::UTF8)
 Check 'static: CHANGELOG has this version' ($changelog.Contains("## [$appVersion]")) $appVersion
+
+# Release notes are built from two sources: the Russian block in
+# RELEASE_NOTES.ru.md goes first, the English CHANGELOG section goes below.
+$releaseOut = Join-Path $testRoot 'release-out'
+$build = Invoke-Script (Join-Path $root 'build-release.ps1') @('-Tag', "v$appVersion", '-OutDir', $releaseOut)
+$releaseNotesPath = Join-Path $releaseOut 'release-notes.md'
+$releaseZipPath = Join-Path $releaseOut 'discord-media-hosts-fix.zip'
+$releaseSumsPath = Join-Path $releaseOut 'SHA256SUMS'
+$releaseNotes = if (Test-Path -LiteralPath $releaseNotesPath) { [IO.File]::ReadAllText($releaseNotesPath, [Text.Encoding]::UTF8) } else { '' }
+$noteLines = @($releaseNotes -split "`r?`n")
+$firstNoteLine = @($noteLines | Where-Object { $_.Trim() -ne '' } | Select-Object -First 1)
+$noteFirstOk = ($firstNoteLine.Count -eq 1 -and $firstNoteLine[0] -match '^##\s+[\u0400-\u04FF]+$')
+Check 'release notes: matching tag builds archive, checksum and Russian-first notes' `
+    ($build.Exit -eq 0 -and (Test-Path -LiteralPath $releaseNotesPath) -and
+     (Test-Path -LiteralPath $releaseZipPath) -and (Test-Path -LiteralPath $releaseSumsPath) -and
+     $noteFirstOk) `
+    ("exit=$($build.Exit) first={0}" -f ($firstNoteLine -join ' '))
+
+$ruNoteLine = 0
+$enNoteLine = 0
+for ($i = 0; $i -lt $noteLines.Count; $i++) {
+    if ($ruNoteLine -eq 0 -and $noteLines[$i] -match '^##\s+[\u0400-\u04FF]+$') { $ruNoteLine = $i + 1 }
+    if ($enNoteLine -eq 0 -and $noteLines[$i] -match ('^## \[' + [regex]::Escape($appVersion) + '\]')) { $enNoteLine = $i + 1 }
+}
+Check 'release notes: English CHANGELOG section follows the Russian block' `
+    ($ruNoteLine -gt 0 -and $enNoteLine -gt $ruNoteLine) `
+    ("ruLine=$ruNoteLine enLine=$enNoteLine")
+
+$ruBullets = 0
+if ($ruNoteLine -gt 0) {
+    for ($i = $ruNoteLine; $i -lt $noteLines.Count; $i++) {
+        if ($noteLines[$i].Trim() -eq '---') { break }
+        if ($noteLines[$i] -match '^\s*-\s+') { $ruBullets++ }
+    }
+}
+Check 'release notes: Russian block has 3 to 5 lines' ($ruBullets -ge 3 -and $ruBullets -le 5) ("bullets=$ruBullets")
+
+$badOut = Join-Path $testRoot 'release-out-bad-tag'
+# The build writes its refusal to stderr; keep that error from stopping the
+# suite while still capturing the exit code.
+$oldErrorActionPreference = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'
+$badBuild = Invoke-Script (Join-Path $root 'build-release.ps1') @('-Tag', 'v0.0.0', '-OutDir', $badOut)
+$ErrorActionPreference = $oldErrorActionPreference
+Check 'release notes: a mismatched tag still fails the build' `
+    ($badBuild.Exit -ne 0 -and -not (Test-Path -LiteralPath (Join-Path $badOut 'release-notes.md'))) `
+    ("exit=$($badBuild.Exit)")
 
 $r = Invoke-Script $srcPath @('-Version')
 Check 'version: exit 0 and prints the AppVersion' ($r.Exit -eq 0 -and (Has $r $appVersion)) ($r.Lines -join ' | ')

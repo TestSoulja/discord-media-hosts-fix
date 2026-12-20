@@ -53,6 +53,12 @@ command, so the released archive is byte-identical to a local rebuild.
   `refused this host (HTTP ...)`, a 5xx is `server error (HTTP ...)`, anything
   else is no answer. The block stays in `hosts` (undo with `remove-pins.bat`)
   and the run exits with code `1`.
+- **Russian text comes first in user-facing documentation.** `README.md` now
+  opens with the Russian header and Russian section, with English below;
+  `dist/release-notes.md` (and the GitHub Release body built from it) starts
+  with the Russian block from `RELEASE_NOTES.ru.md` and continues with the
+  English `CHANGELOG.md` section. `CHANGELOG.md` remains English; the script
+  and the three shipped files are unchanged.
 
 ## [1.11.2] - 2026-12-20
 
