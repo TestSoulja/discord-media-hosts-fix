@@ -7,6 +7,41 @@ $testRoot = Join-Path ([IO.Path]::GetTempPath()) 'discord-media-hosts-fix-tests'
 Remove-Item -LiteralPath $testRoot -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Path $testRoot -Force | Out-Null
 
+# The script remembers its last working config in
+# %LOCALAPPDATA%\discord-media-hosts-fix\last-config.txt. Every test child
+# (powershell, cmd and .bat) must write only inside $testRoot; the real user
+# file is read here once, before the override, and only compared afterwards.
+$script:realLocalAppData = $env:LOCALAPPDATA
+$script:realLastConfigPath = ''
+if ($script:realLocalAppData) {
+    $script:realLastConfigPath = Join-Path (Join-Path $script:realLocalAppData 'discord-media-hosts-fix') 'last-config.txt'
+}
+$script:realLastConfigExists = $false
+$script:realLastConfigHash = ''
+$script:realLastConfigTime = ''
+if ($script:realLastConfigPath -and (Test-Path -LiteralPath $script:realLastConfigPath)) {
+    $script:realLastConfigExists = $true
+    $script:realLastConfigHash = (Get-FileHash -LiteralPath $script:realLastConfigPath -Algorithm SHA256).Hash
+    $script:realLastConfigTime = (Get-Item -LiteralPath $script:realLastConfigPath).LastWriteTimeUtc.ToString('o')
+}
+$script:testLocalAppData = Join-Path $testRoot 'localappdata'
+$script:testAppData = Join-Path $testRoot 'appdata'
+New-Item -ItemType Directory -Path $script:testLocalAppData -Force | Out-Null
+New-Item -ItemType Directory -Path $script:testAppData -Force | Out-Null
+$env:LOCALAPPDATA = $script:testLocalAppData
+$env:APPDATA = $script:testAppData
+
+function Test-RealLastConfigUnchanged {
+    if (-not $script:realLastConfigPath) { return $true }
+    if ($script:realLastConfigExists) {
+        if (-not (Test-Path -LiteralPath $script:realLastConfigPath)) { return $false }
+        $hash = (Get-FileHash -LiteralPath $script:realLastConfigPath -Algorithm SHA256).Hash
+        $time = (Get-Item -LiteralPath $script:realLastConfigPath).LastWriteTimeUtc.ToString('o')
+        return ($hash -eq $script:realLastConfigHash -and $time -eq $script:realLastConfigTime)
+    }
+    return -not (Test-Path -LiteralPath $script:realLastConfigPath)
+}
+
 $script:pass = 0
 $script:fail = 0
 $script:failures = New-Object System.Collections.Generic.List[string]
@@ -23,6 +58,13 @@ function Check {
         Write-Host ("FAIL  {0}  {1}" -f $Name, $Detail) -ForegroundColor Red
     }
 }
+
+Check 'isolation: test children use LOCALAPPDATA and APPDATA inside testRoot' `
+    ($env:LOCALAPPDATA -eq $script:testLocalAppData -and
+     $env:APPDATA -eq $script:testAppData -and
+     $env:LOCALAPPDATA.StartsWith($testRoot, [StringComparison]::OrdinalIgnoreCase) -and
+     $env:APPDATA.StartsWith($testRoot, [StringComparison]::OrdinalIgnoreCase)) `
+    ("LOCALAPPDATA=$($env:LOCALAPPDATA) APPDATA=$($env:APPDATA)")
 
 # A scripted network: every address in __ALIVE__ answers, everything else times
 # out, and a request that does not name an address (the post-write check through
@@ -129,6 +171,8 @@ function New-Variant {
         [switch]$RealHostProbe,
         [string]$StartMarker = '',
         [switch]$NotAdmin,
+        [switch]$RealDnsDiagnosis,
+        [switch]$FailHostsWrite,
         [string]$DefaultHosts = ''
     )
 
@@ -298,6 +342,12 @@ function Test-Winws {
 }
 "@.Replace('__MARKER__', $StartMarker)
     }
+    if ($FailHostsWrite) {
+        $stubs += @"
+
+function Save-HostsText { param([string]`$Path, [string]`$Text, [string]`$Kind) throw 'simulated hosts write failure' }
+"@
+    }
 
     # A stub defined next to the preconditions is too late for the undo branch:
     # that branch runs before it. Rename the real implementations so a stub is
@@ -315,9 +365,12 @@ function Test-Winws {
     if ($RevertHosts) { $stubTargets += 'Get-HostsText' }
     if ($NoWinws) { $stubTargets += 'Test-Winws' }
     if ($WinwsAfterStart) { $stubTargets += 'Test-Winws' }
+    if ($ExtraStubs -match '(?m)^\s*function\s+Test-Winws\b') { $stubTargets += 'Test-Winws' }
+    if ($FailHostsWrite) { $stubTargets += 'Save-HostsText' }
     if ($RealHostProbe) { $stubTargets = @($stubTargets | Where-Object { $_ -ne 'Get-HostProbe' }) }
     if ($RealProbes) { $stubTargets = @($stubTargets | Where-Object { $_ -ne 'Test-MediaEndpoint' }) }
     if ($FakeProbes) { $stubTargets = @($stubTargets | Where-Object { $_ -ne 'Get-AliveAddresses' }) }
+    if ($RealDnsDiagnosis) { $stubTargets = @($stubTargets | Where-Object { $_ -ne 'Get-DnsDiagnosis' }) }
     foreach ($fn in $stubTargets) {
         $code = $code.Replace(('function {0} {{' -f $fn), ('function {0}-Real {{' -f $fn))
     }
@@ -384,6 +437,103 @@ function New-FakeZapret {
         Set-Content -LiteralPath $file -Value '' -Encoding ASCII
     }
     return $dir
+}
+
+# A config fixture for the selection and sweep tests: every .bat records its
+# launch in trace.log and its name in active.txt, so the tests can prove which
+# bundle script was started, in what order, and whether it was stopped. No real
+# winws process is involved.
+function New-ConfigZapret {
+    param([string]$Name, [string[]]$Configs, [string[]]$ExtraFiles = @())
+    $dir = Join-Path $testRoot $Name
+    Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Path (Join-Path $dir 'bin') -Force | Out-Null
+    Set-Content -LiteralPath (Join-Path $dir 'bin\winws2.exe') -Value '' -Encoding ASCII
+    foreach ($cfg in $Configs) {
+        $lines = @(
+            '@echo off',
+            ('echo start {0}>> "%~dp0trace.log"' -f $cfg),
+            ('echo {0}> "%~dp0active.txt"' -f $cfg)
+        )
+        Set-Content -LiteralPath (Join-Path $dir $cfg) -Value $lines -Encoding ASCII
+    }
+    foreach ($extra in $ExtraFiles) {
+        $path = Join-Path $dir $extra
+        if (-not (Test-Path -LiteralPath $path)) {
+            Set-Content -LiteralPath $path -Value '@echo off' -Encoding ASCII
+        }
+    }
+    return [pscustomobject]@{
+        Dir = $dir
+        Trace = (Join-Path $dir 'trace.log')
+        State = (Join-Path $dir 'active.txt')
+    }
+}
+
+function Reset-ConfigZapret {
+    param($Fixture, [string]$InitialState = '')
+    Remove-Item -LiteralPath $Fixture.Trace -ErrorAction SilentlyContinue
+    if ($InitialState) {
+        Set-Content -LiteralPath $Fixture.State -Value $InitialState -Encoding ASCII
+    }
+    else {
+        Remove-Item -LiteralPath $Fixture.State -ErrorAction SilentlyContinue
+    }
+}
+
+function Get-ConfigTrace {
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path)) { return @() }
+    return @(Get-Content -LiteralPath $Path |
+        Where-Object { $_ -match '^(start|stop)\b' } |
+        ForEach-Object { $_.Trim() })
+}
+
+function New-ConfigStubs {
+    param(
+        $Fixture,
+        [string]$Winner = '*',
+        [string]$Media = 'ok',
+        [string]$Control = 'fail',
+        [string]$Diagnosis = 'name|162.159.141.232'
+    )
+    $template = @'
+function Start-Sleep {
+    param([int]$Seconds = 0, [int]$Milliseconds = 0)
+    [System.Threading.Thread]::Sleep(1)
+}
+function Test-Winws {
+    if (-not (Test-Path -LiteralPath '__STATE__')) { return $false }
+    $text = ''
+    try { $text = ([IO.File]::ReadAllText('__STATE__')).Trim() } catch { return $false }
+    return ($text -ne '')
+}
+function Stop-Winws {
+    if (Test-Path -LiteralPath '__STATE__') {
+        Remove-Item -LiteralPath '__STATE__' -Force
+        Add-Content -LiteralPath '__TRACE__' -Value 'stop' -Encoding ASCII
+    }
+}
+function Test-MediaEndpoint {
+    param([string]$ResolveTo = '', [string]$HostName = 'media.discordapp.net', [int]$TimeoutSec = 8)
+    $active = ''
+    if (Test-Path -LiteralPath '__STATE__') {
+        try { $active = ([IO.File]::ReadAllText('__STATE__')).Trim() } catch { $active = '' }
+    }
+    if ('__WINNER__' -eq '*' -or $active -eq '__WINNER__') { return '__MEDIA__' }
+    return 'dead'
+}
+function Test-ControlHost { param([string]$HostName = 'discord.com', [int]$TimeoutSec = 8) return '__CONTROL__' }
+function Get-BlockDiagnosis { param([string[]]$Addresses, [int]$TimeoutMs = 6000) return '__DIAG__' }
+function Get-CimInstance { [CmdletBinding()] param([string]$ClassName) return @() }
+'@
+    $out = $template.Replace('__STATE__', $Fixture.State.Replace("'", "''"))
+    $out = $out.Replace('__TRACE__', $Fixture.Trace.Replace("'", "''"))
+    $out = $out.Replace('__WINNER__', $Winner.Replace("'", "''"))
+    $out = $out.Replace('__MEDIA__', $Media.Replace("'", "''"))
+    $out = $out.Replace('__CONTROL__', $Control.Replace("'", "''"))
+    $out = $out.Replace('__DIAG__', $Diagnosis.Replace("'", "''"))
+    return $out
 }
 
 function File-Hash {
@@ -1555,6 +1705,220 @@ Check 'launch: the bundle general.bat is what starts, not the exe' `
      -not (Has $r 'Starting the bypass: winws2.exe')) `
     ("exit=$($r.Exit) marker=$(Test-Path -LiteralPath $launchMarker)")
 
+# ---------- config choice: listing, -Config, -MaxConfigs, sweep, RestartZapret ------
+$settingsDir = Join-Path $script:testLocalAppData 'discord-media-hosts-fix'
+$configLast = Join-Path $settingsDir 'last-config.txt'
+
+# -ShowConfigs: lists every real config, marks default, skips service.bat, exits 0
+# and writes nothing at all.
+Remove-Item -LiteralPath $settingsDir -Recurse -Force -ErrorAction SilentlyContinue
+$showFx = New-ConfigZapret -Name 'config-show' -Configs @('general (ALT).bat', 'general.bat', 'general-alt.bat') -ExtraFiles @('service.bat')
+$showVariant = New-Variant -Name 'config-show' -SystemFile -AliveEmpty -Runner '@()'
+New-HostsFile $hosts $plainHosts
+$before = File-Hash $hosts
+$r = Invoke-Script $showVariant @('-ZapretDir', $showFx.Dir, '-HostsFile', $hosts, '-ShowConfigs', '-IgnoreVpn', '-NoRestart')
+Check 'config: -ShowConfigs lists configs, marks the default and skips service.bat' `
+    ($r.Exit -eq 0 -and
+     (Last-NonEmptyLine $r.Lines) -eq 'Done - you can close this window.' -and
+     (Has $r 'Configs found:') -and
+     (Has $r '[1] general (ALT).bat') -and
+     (Has $r '[2] general.bat   <- default') -and
+     (Has $r '[3] general-alt.bat') -and
+     -not (Has $r 'service.bat')) `
+    ("exit=$($r.Exit) " + (($r.Lines | Where-Object { $_ -match '^\s+\[\d+\]|service\.bat' }) -join ' | '))
+Check 'config: -ShowConfigs writes nothing and starts nothing' `
+    ((File-Hash $hosts) -eq $before -and
+     -not (Test-Path -LiteralPath $configLast) -and
+     -not (Test-Path -LiteralPath $showFx.Trace) -and
+     -not (Test-Path -LiteralPath $showFx.State) -and
+     -not (Has $r 'Starting the bypass')) `
+    ("last=$(Test-Path -LiteralPath $configLast) trace=$(Test-Path -LiteralPath $showFx.Trace)")
+
+# -Config NAME: exactly one config is tried, even when it fails.
+$oneFx = New-ConfigZapret -Name 'config-one' -Configs @('general.bat', 'general-b.bat', 'general-c.bat')
+Reset-ConfigZapret $oneFx
+$oneStubs = New-ConfigStubs $oneFx -Media 'dead' -Control 'fail'
+$oneVariant = New-Variant -Name 'config-one' -SystemFile -AliveEmpty -Runner '@()' -ExtraStubs $oneStubs
+New-HostsFile $hosts $plainHosts
+$r = Invoke-Script $oneVariant @('-ZapretDir', $oneFx.Dir, '-Config', 'general-b.bat', '-HostsFile', $hosts, '-IgnoreVpn', '-NoRestart')
+$oneTrace = @(Get-ConfigTrace $oneFx.Trace)
+Check 'config: -Config tries exactly that one config and never switches after failure' `
+    ($r.Exit -eq 2 -and
+     (Has $r 'Config: general-b.bat') -and
+     (Has $r 'Trying config 1/1: general-b.bat') -and
+     -not (Has $r 'Trying config 2') -and
+     $oneTrace.Count -eq 1 -and $oneTrace[0] -eq 'start general-b.bat') `
+    ("exit=$($r.Exit) trace=" + ($oneTrace -join ','))
+
+# -MaxConfigs N: the first N configs in Get-ConfigOrder are tried, no more.
+$maxFx = New-ConfigZapret -Name 'config-max' -Configs @('general.bat', 'general-b.bat', 'general-c.bat', 'zzz.bat')
+Reset-ConfigZapret $maxFx
+$maxStubs = New-ConfigStubs $maxFx -Media 'dead' -Control 'fail'
+$maxVariant = New-Variant -Name 'config-max' -SystemFile -AliveEmpty -Runner '@()' -ExtraStubs $maxStubs
+New-HostsFile $hosts $plainHosts
+Remove-Item -LiteralPath $configLast -ErrorAction SilentlyContinue
+$r = Invoke-Script $maxVariant @('-ZapretDir', $maxFx.Dir, '-MaxConfigs', '2', '-HostsFile', $hosts, '-IgnoreVpn', '-NoRestart')
+$maxTrace = @(Get-ConfigTrace $maxFx.Trace)
+Check 'config: -MaxConfigs 2 tries only the first two configs in order' `
+    ($r.Exit -eq 2 -and
+     (Has $r 'Trying config 1/2: general.bat') -and
+     (Has $r 'Trying config 2/2: general-b.bat') -and
+     (Has $r 'First 2 configs were tried - none got the images through.') -and
+     -not (Has $r 'Trying config 3') -and
+     ($maxTrace -join '|') -eq 'start general.bat|stop|start general-b.bat') `
+    ("exit=$($r.Exit) trace=" + ($maxTrace -join ','))
+
+# Auto-switch: the first config fails, it is stopped, the next one works and is
+# saved under the isolated LOCALAPPDATA; the next run tries it first.
+$autoFx = New-ConfigZapret -Name 'config-auto' -Configs @('general.bat', 'general-b.bat')
+Reset-ConfigZapret $autoFx
+$autoStubs = New-ConfigStubs $autoFx -Winner 'general-b.bat' -Media 'ok' -Control 'fail'
+$autoVariant = New-Variant -Name 'config-auto' -SystemFile -AliveEmpty -Runner '@()' -ExtraStubs $autoStubs
+New-HostsFile $hosts $plainHosts
+$r = Invoke-Script $autoVariant @('-ZapretDir', $autoFx.Dir, '-HostsFile', $hosts, '-IgnoreVpn', '-NoRestart')
+$autoTrace = @(Get-ConfigTrace $autoFx.Trace)
+Check 'config: a failed config is stopped and the next working config is tried and kept' `
+    ($r.Exit -eq 0 -and
+     (Has $r 'Trying config 1/2: general.bat') -and
+     (Has $r 'general.bat did not get images through.') -and
+     (Has $r 'Trying config 2/2: general-b.bat') -and
+     (Has $r 'This one works - keeping it.') -and
+     ($autoTrace -join '|') -eq 'start general.bat|stop|start general-b.bat') `
+    ("exit=$($r.Exit) trace=" + ($autoTrace -join ','))
+$isolatedLastOk = ((Test-Path -LiteralPath $configLast) -and
+    ($configLast.StartsWith($testRoot, [StringComparison]::OrdinalIgnoreCase)) -and
+    ([IO.File]::ReadAllText($configLast)).Trim() -eq 'general-b.bat')
+$isolatedContent = '<missing>'
+if (Test-Path -LiteralPath $configLast) { $isolatedContent = ([IO.File]::ReadAllText($configLast) -replace '\s+', ' ') }
+Check 'isolation: saved last-config lands inside testRoot' `
+    $isolatedLastOk `
+    ("path=$configLast exists=$(Test-Path -LiteralPath $configLast) content=$isolatedContent")
+$realHashNow = '<absent>'
+if ($script:realLastConfigPath -and (Test-Path -LiteralPath $script:realLastConfigPath)) {
+    $realHashNow = (Get-FileHash -LiteralPath $script:realLastConfigPath -Algorithm SHA256).Hash
+}
+Check 'isolation: real user last-config is unchanged after a save scenario' `
+    (Test-RealLastConfigUnchanged) `
+    ("real=$($script:realLastConfigPath) existed=$($script:realLastConfigExists) before=$($script:realLastConfigHash) now=$realHashNow")
+
+Reset-ConfigZapret $autoFx
+$r = Invoke-Script $autoVariant @('-ZapretDir', $autoFx.Dir, '-HostsFile', $hosts, '-IgnoreVpn', '-NoRestart')
+$autoTrace2 = @(Get-ConfigTrace $autoFx.Trace)
+Check 'config: the next run tries the remembered config first' `
+    ($r.Exit -eq 0 -and
+     (Has $r 'Config: general-b.bat') -and
+     (Has $r 'Trying config 1/2: general-b.bat') -and
+     -not (Has $r 'Starting the bypass: general.bat') -and
+     ($autoTrace2 -join '|') -eq 'start general-b.bat') `
+    ("exit=$($r.Exit) trace=" + ($autoTrace2 -join ','))
+
+# Blackhole: the first config exposes a dead TCP 443, the sweep stops at once and
+# zapret is left running (no stop, no second config).
+$holeFx = New-ConfigZapret -Name 'config-blackhole' -Configs @('general.bat', 'general-b.bat', 'general-c.bat')
+Reset-ConfigZapret $holeFx
+$holeStubs = New-ConfigStubs $holeFx -Media 'dead' -Control 'fail' -Diagnosis 'blackhole'
+$holeVariant = New-Variant -Name 'config-blackhole' -SystemFile -AliveEmpty -Runner '@()' -ExtraStubs $holeStubs
+New-HostsFile $hosts $plainHosts
+Remove-Item -LiteralPath $configLast -ErrorAction SilentlyContinue
+$r = Invoke-Script $holeVariant @('-ZapretDir', $holeFx.Dir, '-HostsFile', $hosts, '-IgnoreVpn', '-NoRestart')
+$holeTrace = @(Get-ConfigTrace $holeFx.Trace)
+Check 'config: blackhole stops the sweep and other configs are not tried' `
+    ($r.Exit -eq 2 -and
+     (Has $r 'Trying config 1/3: general.bat') -and
+     (Has $r 'The Discord CDN does not answer at all here - another config cannot open it.') -and
+     -not (Has $r 'Trying config 2') -and
+     -not (Has $r 'All 3 configs were tried') -and
+     ($holeTrace -join '|') -eq 'start general.bat') `
+    ("exit=$($r.Exit) trace=" + ($holeTrace -join ','))
+Check 'config: on blackhole zapret is left running, not stopped' `
+    ((Test-Path -LiteralPath $holeFx.State) -and
+     ([IO.File]::ReadAllText($holeFx.State)).Trim() -eq 'general.bat' -and
+     @($holeTrace | Where-Object { $_ -eq 'stop' }).Count -eq 0) `
+    ("state=$(Test-Path -LiteralPath $holeFx.State) trace=" + ($holeTrace -join ','))
+
+# -RestartZapret: a healthy running bypass is left alone without the flag and
+# restarted (stop, then start) with it.
+$restartFx = New-ConfigZapret -Name 'config-restart' -Configs @('general.bat')
+Reset-ConfigZapret $restartFx -InitialState 'general.bat'
+$restartStubs = New-ConfigStubs $restartFx -Winner 'general.bat' -Media 'ok' -Control 'ok'
+$restartVariant = New-Variant -Name 'config-restart' -SystemFile -AliveEmpty -Runner '@()' -ExtraStubs $restartStubs
+New-HostsFile $hosts $plainHosts
+$r = Invoke-Script $restartVariant @('-ZapretDir', $restartFx.Dir, '-HostsFile', $hosts, '-IgnoreVpn', '-NoRestart')
+$restartTrace = @(Get-ConfigTrace $restartFx.Trace)
+$restartStateOk = ((Test-Path -LiteralPath $restartFx.State) -and
+    (([IO.File]::ReadAllText($restartFx.State)).Trim() -eq 'general.bat'))
+Check 'config: a healthy running winws is not restarted without -RestartZapret' `
+    ($r.Exit -eq 0 -and
+     (Has $r 'Images get through the running zapret.') -and
+     -not (Has $r 'Starting the bypass') -and
+     -not (Has $r 'Trying config') -and
+     $restartTrace.Count -eq 0 -and
+     $restartStateOk) `
+    ("exit=$($r.Exit) trace=" + ($restartTrace -join ',') + " state=$restartStateOk")
+
+Reset-ConfigZapret $restartFx -InitialState 'general.bat'
+$r = Invoke-Script $restartVariant @('-ZapretDir', $restartFx.Dir, '-HostsFile', $hosts, '-IgnoreVpn', '-NoRestart', '-RestartZapret')
+$restartTrace2 = @(Get-ConfigTrace $restartFx.Trace)
+Check 'config: -RestartZapret stops and starts the bypass even when media works' `
+    ($r.Exit -eq 0 -and
+     (Has $r 'Trying config 1/1: general.bat') -and
+     (Has $r 'Starting the bypass: general.bat') -and
+     (Has $r 'This one works - keeping it.') -and
+     ($restartTrace2 -join '|') -eq 'stop|start general.bat') `
+    ("exit=$($r.Exit) trace=" + ($restartTrace2 -join ','))
+
+# -Prompt: numbered menu, wrong input asks again, the chosen config starts and
+# is remembered.
+$promptFx = New-ConfigZapret -Name 'config-prompt' -Configs @('general.bat', 'general-b.bat')
+Reset-ConfigZapret $promptFx
+Remove-Item -LiteralPath $configLast -ErrorAction SilentlyContinue
+$promptStubs = New-ConfigStubs $promptFx -Winner 'general-b.bat' -Media 'ok' -Control 'fail'
+$promptVariant = New-Variant -Name 'config-prompt' -SystemFile -AliveEmpty -Runner '@()' -ExtraStubs $promptStubs
+New-HostsFile $hosts $plainHosts
+$r = Invoke-Script $promptVariant @('-ZapretDir', $promptFx.Dir, '-Prompt', '-HostsFile', $hosts, '-IgnoreVpn', '-NoRestart') -Feed -InputText "0`r`n2"
+$promptTrace = @(Get-ConfigTrace $promptFx.Trace)
+$promptLastText = '<missing>'
+if (Test-Path -LiteralPath $configLast) { $promptLastText = ([IO.File]::ReadAllText($configLast) -replace '\s+', ' ') }
+$promptLastOk = ((Test-Path -LiteralPath $configLast) -and
+    ([IO.File]::ReadAllText($configLast)).Trim() -eq 'general-b.bat')
+Check 'config: -Prompt shows the menu, re-asks on bad input and starts the pick' `
+    ($r.Exit -eq 0 -and
+     (Has $r 'Configs found:') -and
+     (Has $r '[1] general.bat   <- default') -and
+     (Has $r '[2] general-b.bat') -and
+     (Has $r 'Type a number from the list.') -and
+     (Has $r 'Config: general-b.bat') -and
+     (Has $r 'This one works - keeping it.') -and
+     -not (Has $r 'Starting the bypass: general.bat') -and
+     ($promptTrace -join '|') -eq 'start general-b.bat' -and
+     $promptLastOk) `
+    ("exit=$($r.Exit) trace=" + ($promptTrace -join ',') + " last=$promptLastText")
+
+# A missing name in last-config.txt falls back to general.bat without crashing.
+$fallbackFx = New-ConfigZapret -Name 'config-fallback' -Configs @('general.bat', 'general-b.bat')
+Reset-ConfigZapret $fallbackFx
+New-Item -ItemType Directory -Path $settingsDir -Force | Out-Null
+Set-Content -LiteralPath $configLast -Value 'no-such-config.bat' -Encoding ASCII
+$fallbackStubs = New-ConfigStubs $fallbackFx -Winner 'general.bat' -Media 'ok' -Control 'fail'
+$fallbackVariant = New-Variant -Name 'config-fallback' -SystemFile -AliveEmpty -Runner '@()' -ExtraStubs $fallbackStubs
+New-HostsFile $hosts $plainHosts
+$r = Invoke-Script $fallbackVariant @('-ZapretDir', $fallbackFx.Dir, '-HostsFile', $hosts, '-ShowConfigs', '-IgnoreVpn', '-NoRestart')
+Check 'config: a missing last-config name falls back to general.bat in the list' `
+    ($r.Exit -eq 0 -and
+     (Has $r '[1] general.bat   <- default') -and
+     -not (Has $r 'no-such-config.bat') -and
+     -not (Has $r 'Stopped')) `
+    ("exit=$($r.Exit) " + (($r.Lines | Where-Object { $_ -match 'default|no-such' }) -join ' | '))
+$r = Invoke-Script $fallbackVariant @('-ZapretDir', $fallbackFx.Dir, '-HostsFile', $hosts, '-IgnoreVpn', '-NoRestart')
+$fallbackTrace = @(Get-ConfigTrace $fallbackFx.Trace)
+Check 'config: a missing last-config name still starts general.bat without crashing' `
+    ($r.Exit -eq 0 -and
+     (Has $r 'Config: general.bat') -and
+     (Has $r 'Starting the bypass: general.bat') -and
+     (Has $r 'This one works - keeping it.') -and
+     ($fallbackTrace -join '|') -eq 'start general.bat') `
+    ("exit=$($r.Exit) trace=" + ($fallbackTrace -join ','))
+
 # ---------- DNS vs DoH and IPv6: reported, never "fixed" ----------
 $dnsMismatchStub = @'
 function Get-DnsDiagnosis { param([string]$Name = 'media.discordapp.net', [string[]]$Pinned = @()) return [pscustomobject]@{ Name = $Name; System = @('10.9.9.9'); Doh = @('162.159.141.232'); Verdict = 'mismatch' } }
@@ -1595,6 +1959,80 @@ Check 'diagnostics: no AAAA record is reported as a non-factor' `
     ($r.Exit -eq 0 -and (Has $r 'IPv6:   no AAAA record') -and
      -not (Has $r 'Discord may try IPv6 first')) `
     ("exit=$($r.Exit)")
+
+# ---------- scenario diagnostics: proxy, answering IPv6, DoH, write error, split tunnel ------
+$proxyStub = @'
+function Get-SystemProxy { return '10.0.0.5:8080' }
+'@
+$proxyDiag = New-Variant -Name 'diag-proxy' -SystemFile -Media 'ok' -Runner '@()' -ExtraStubs $proxyStub
+New-HostsFile $hosts $plainHosts
+$r = Invoke-Script $proxyDiag @('-NoZapret', '-HostsFile', $hosts, '-IgnoreVpn', '-NoRestart')
+Check 'diagnostics: an enabled system proxy is named in the report' `
+    ($r.Exit -eq 0 -and
+     (Has $r 'system proxy: 10.0.0.5:8080.') -and
+     (Has $r 'a system proxy is set (10.0.0.5:8080)')) `
+    ("exit=$($r.Exit) " + (($r.Lines | Where-Object { $_ -match 'proxy' }) -join ' | '))
+
+$ipv6OkStub = @'
+function Get-Ipv6Diagnosis { param([string[]]$Names = @('media.discordapp.net'), [int]$Max = 6) return [pscustomobject]@{ Present = $true; Answers = $true; Addresses = @('2606:4700::1','2606:4700::2') } }
+'@
+$ipv6Ok = New-Variant -Name 'diag-ipv6-answers' -SystemFile -Media 'ok' -Runner '@()' -ExtraStubs $ipv6OkStub
+New-HostsFile $hosts $plainHosts
+$r = Invoke-Script $ipv6Ok @('-NoZapret', '-HostsFile', $hosts, '-IgnoreVpn', '-NoRestart')
+Check 'diagnostics: IPv6 that is present and answers gets no warning' `
+    ($r.Exit -eq 0 -and
+     (Has $r 'IPv6:   AAAA present (2606:4700::1, 2606:4700::2) and port 443 answers.') -and
+     -not (Has $r 'Discord may try IPv6 first') -and
+     -not (Has $r 'IPv6 is present but does not answer')) `
+    ("exit=$($r.Exit) " + (($r.Lines | Where-Object { $_ -match 'IPv6' }) -join ' | '))
+
+$dohUnavailable = New-Variant -Name 'diag-doh-unavailable' -SystemFile -Media 'ok' -Runner '@()' `
+    -RealDnsDiagnosis -DnsIps @('162.159.141.232')
+New-HostsFile $hosts $plainHosts
+$r = Invoke-Script $dohUnavailable @('-NoZapret', '-HostsFile', $hosts, '-IgnoreVpn', '-NoRestart')
+Check 'diagnostics: unavailable DoH is not called a poisoned DNS' `
+    ($r.Exit -eq 0 -and
+     (Has $r 'DNS:    DoH check unavailable; system answer: 162.159.141.232.') -and
+     -not (Has $r 'DNS answers not what the world sees') -and
+     -not (Has $r 'DNS answers differ from DoH') -and
+     -not (Has $r 'poisoned')) `
+    ("exit=$($r.Exit) " + (($r.Lines | Where-Object { $_ -match 'DNS' }) -join ' | '))
+
+$failHosts = Join-Path $testRoot 'hosts-write-throws.txt'
+New-HostsFile $failHosts $plainHosts
+$failHostsBefore = File-Hash $failHosts
+$failWrite = New-Variant -Name 'hosts-write-throws' -Media 'dead' -AliveStub -Runner '@()' -FailHostsWrite
+$r = Invoke-Script $failWrite @('-NoZapret', '-HostsFile', $failHosts, '-IgnoreVpn', '-NoRestart')
+Check 'write: a hosts write exception reports Could not write hosts and exits 1' `
+    ($r.Exit -eq 1 -and
+     (Has $r 'Could not write hosts: simulated hosts write failure') -and
+     (Last-NonEmptyLine $r.Lines) -eq 'Stopped - see Next step above.') `
+    ("exit=$($r.Exit) " + (($r.Lines | Where-Object { $_ -match 'Could not write|Stopped' }) -join ' | '))
+$failBackups = @(Get-ChildItem -Path ("{0}.bak-*" -f $failHosts) -ErrorAction SilentlyContinue).Count
+Check 'write: a hosts write exception is not counted as success or a backup' `
+    ((File-Hash $failHosts) -eq $failHostsBefore -and
+     $failBackups -eq 0 -and
+     -not (Has $r 'Address list updated') -and
+     -not (Has $r 'Nothing stays running in the background') -and
+     -not (Has $r 'Done - you can close this window.')) `
+    ("hashSame=$((File-Hash $failHosts) -eq $failHostsBefore) backups=$failBackups")
+
+$splitStub = @'
+function Get-VpnAdapters { return @([pscustomobject]@{ Name = 'TestVPN'; InterfaceIndex = 77; ifIndex = 77; Status = 'Up'; InterfaceDescription = 'TestVPN' }) }
+'@
+$splitVpn = New-Variant -Name 'diag-split-tunnel' -SystemFile -Media 'ok' -AliveStub -Runner '@()' -ExtraStubs $splitStub
+New-HostsFile $hosts $plainHosts
+$before = File-Hash $hosts
+$r = Invoke-Script $splitVpn @('-NoZapret', '-HostsFile', $hosts, '-NoRestart')
+Check 'vpn: an adapter up without the default route is only a note, not exit 3' `
+    ($r.Exit -eq 0 -and
+     (Has $r 'A VPN adapter is up (TestVPN), but your traffic does not go through it.') -and
+     (Has $r 'Fine for this fix.') -and
+     (Has $r 'TestVPN (adapter up, not the default route)') -and
+     -not (Has $r 'VPN is on') -and
+     -not (Has $r 'Stopped') -and
+     (File-Hash $hosts) -eq $before) `
+    ("exit=$($r.Exit) " + (($r.Lines | Where-Object { $_ -match 'VPN|vpn' }) -join ' | '))
 
 # ---------- cdn.discordapp.com: one decision per host ----------
 $cdnBrokenStub = @'
