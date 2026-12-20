@@ -788,6 +788,41 @@ Check 'candidates: an address from the resolver is probed and pinned' `
     ($r.Exit -eq 0 -and (Count-Lines $hosts '^188\.114\.97\.3 media\.discordapp\.net') -eq 1) `
     ("exit=$($r.Exit)")
 
+# ---------- -ExtraIPs: IPv4 only ----------
+$extraIpv4 = New-Variant -Name 'extra-ipv4' -SystemFile -FakeProbes -RealProbes `
+    -AliveIps @('203.0.113.7')
+New-HostsFile $hosts $plainHosts
+$r = Invoke-Script $extraIpv4 @('-NoZapret', '-HostsFile', $hosts, '-IgnoreVpn', '-Force', '-ExtraIPs', '203.0.113.7')
+Check 'extraips: a valid IPv4 is probed and pinned as before' `
+    ($r.Exit -eq 0 -and (Count-Lines $hosts '^203\.0\.113\.7 media\.discordapp\.net') -eq 1) `
+    ("exit=$($r.Exit)")
+
+$invalidExtra = New-Variant -Name 'extra-invalid' -SystemFile -Media 'dead' -AliveEmpty -Runner '@()'
+New-HostsFile $hosts $plainHosts
+$before = File-Hash $hosts
+$r = Invoke-Script $invalidExtra @('-NoZapret', '-HostsFile', $hosts, '-IgnoreVpn', '-ExtraIPs', '2606:4700::1,not-an-ip')
+Check 'extraips: IPv6 and garbage are rejected before any probe' `
+    ($r.Exit -eq 1 -and (Has $r '-ExtraIPs accepts IPv4 addresses only') -and
+     (Has $r '2606:4700::1') -and (Has $r 'not-an-ip') -and
+     -not (Has $r 'Probing Cloudflare addresses')) `
+    ("exit=$($r.Exit)")
+Check 'extraips: a rejected run ends with Stopped - nothing was changed.' `
+    ((Last-NonEmptyLine $r.Lines) -eq 'Stopped - nothing was changed.') `
+    ((Last-NonEmptyLine $r.Lines))
+Check 'extraips: a rejected run leaves hosts untouched' ((File-Hash $hosts) -eq $before)
+
+# An IPv6 literal already inside the pin block must not crash the run and must
+# not survive into the rewritten block.
+$ipv6Block = "# >>> discord-media-pin (auto) >>>`r`n2001:db8::1 media.discordapp.net`r`n# <<< discord-media-pin (auto) <<<`r`n127.0.0.1 localhost`r`n"
+New-HostsFile $hosts $ipv6Block
+$ipv6Pin = New-Variant -Name 'hosts-ipv6-pin' -SystemFile -Media 'ok' -Runner '@()'
+$r = Invoke-Script $ipv6Pin @('-NoZapret', '-HostsFile', $hosts, '-IgnoreVpn', '-NoRestart')
+Check 'hosts: an IPv6 pin in the block does not break the run and is dropped' `
+    ($r.Exit -eq 0 -and
+     (Count-Lines $hosts '2001:db8::1') -eq 0 -and
+     (Count-Lines $hosts '127\.0\.0\.1 localhost') -eq 1) `
+    ("exit=$($r.Exit)")
+
 # ---------- the pin must serve the name, not just answer ----------
 $refused = New-Variant -Name 'verify-421' -SystemFile -FakeProbes -RealProbes `
     -AliveIps @('162.159.137.232') -ThroughCode '421'

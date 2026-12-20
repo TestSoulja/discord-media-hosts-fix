@@ -150,8 +150,38 @@ function Write-Finish {
     Set-WindowTitle ("Discord media fix - {0}" -f $Title)
 }
 
+# Strict dotted-quad IPv4 validation. -ExtraIPs, pin parsing and pin sorting
+# all go through this so an IPv6 literal or a typo can never reach [version]
+# or the pin block.
+function Test-IPv4Address {
+    param([string]$Value)
+    if ([string]::IsNullOrWhiteSpace($Value)) { return $false }
+    $parts = $Value.Split('.')
+    if ($parts.Count -ne 4) { return $false }
+    foreach ($part in $parts) {
+        if ($part -notmatch '^\d{1,3}$') { return $false }
+        if ([int]$part -gt 255) { return $false }
+    }
+    return $true
+}
+
+function Get-IPv4SortKey {
+    param([string]$Value)
+    $parts = $Value.Split('.')
+    return ([int64]$parts[0] * 16777216) + ([int64]$parts[1] * 65536) +
+        ([int64]$parts[2] * 256) + [int64]$parts[3]
+}
+
+# Same numeric order as the old [version] sort for valid IPv4, but a non-IPv4
+# string is dropped instead of throwing. The pin block only ever gets IPv4.
+function Sort-IPv4Addresses {
+    param([string[]]$Addresses)
+    $valid = @($Addresses | Where-Object { Test-IPv4Address ([string]$_) })
+    return @($valid | Sort-Object { Get-IPv4SortKey ([string]$_) })
+}
+
 # Single source of truth for the version. Keep in sync with CHANGELOG.md.
-$AppVersion = '1.11.1'
+$AppVersion = '1.11.2'
 
 $ErrorActionPreference = 'Stop'
 
@@ -170,6 +200,15 @@ if ($Version) {
 # Split and trim so both forms work.
 $Hosts = @($Hosts | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 $ExtraIPs = @($ExtraIPs | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+$invalidExtraIPs = @($ExtraIPs | Where-Object { -not (Test-IPv4Address $_) } | Select-Object -Unique)
+if ($invalidExtraIPs.Count -gt 0) {
+    Write-Step ''
+    Write-Step ("-ExtraIPs accepts IPv4 addresses only. Rejected: {0}" -f ($invalidExtraIPs -join ', ')) 'Red'
+    Write-Step 'Use dotted-quad IPv4 addresses, for example: -ExtraIPs 162.159.141.232' 'Yellow'
+    Write-Finish 'Stopped - nothing was changed.' 'Yellow' 'stopped'
+    exit 1
+}
+$ExtraIPs = @($ExtraIPs | Where-Object { Test-IPv4Address $_ })
 
 if (-not $Hosts -or $Hosts.Count -eq 0) {
     $Hosts = @('media.discordapp.net', 'images-ext-1.discordapp.net', 'images-ext-2.discordapp.net', 'cdn.discordapp.com')
@@ -1347,7 +1386,8 @@ function Get-PinnedAddressesForHost {
         if ($line.Trim() -eq $pinStart) { $inBlock = $true; continue }
         if ($line.Trim() -eq $pinEnd) { $inBlock = $false; continue }
         if (-not $inBlock) { continue }
-        if ($line -match '^\s*(\d{1,3}(?:\.\d{1,3}){3})\s+(\S+)') {
+        if ($line.TrimStart().StartsWith('#')) { continue }
+        if ($line -match '^\s*(\S+)\s+(\S+)') {
             if ($Matches[2] -ieq $Name -and -not $found.Contains($Matches[1])) {
                 $found.Add($Matches[1])
             }
@@ -2027,10 +2067,10 @@ if ($isSystemFile -and -not $Force) {
             # that just answered. A stale pin (a dead test address, an address that
             # rotated away) is the very thing that breaks the name, so it is
             # dropped even though the host itself is healthy.
-            $keep = @($old | Sort-Object { [version]$_ })
-            $dropped = @()
+            $keep = @(Sort-IPv4Addresses -Addresses $old)
+            $dropped = @($old | Where-Object { -not (Test-IPv4Address $_) })
             if ($probe.Answered.Count -gt 0) {
-                $keep = @($old | Where-Object { $probe.Answered -contains $_ } | Sort-Object { [version]$_ })
+                $keep = @(Sort-IPv4Addresses -Addresses @($old | Where-Object { $probe.Answered -contains $_ }))
                 $dropped = @($old | Where-Object { $probe.Answered -notcontains $_ })
             }
             if ($dropped.Count -gt 0) {
@@ -2056,7 +2096,7 @@ if ($isSystemFile -and -not $Force) {
             $hostPlan.Add([pscustomobject]@{
                 Name = $name
                 State = 'partial'
-                Addresses = @($probe.Answered | Sort-Object { [version]$_ })
+                Addresses = @(Sort-IPv4Addresses -Addresses @($probe.Answered))
                 Failed = @($probe.Failed)
             })
             $partialHosts += $name
@@ -2336,7 +2376,7 @@ if ($needFix) {
         if ($matched.Count -gt 0) {
             # One set of addresses must always produce the same block text: sort
             # by IP, not by the order DNS happened to answer.
-            $matched = @($matched | Sort-Object { [version]$_ })
+            $matched = @(Sort-IPv4Addresses -Addresses $matched)
             $entry.Addresses = @($matched)
             $pinPlan[$entry.Name] = @($matched)
             $pinnedNames += $entry.Name
@@ -2374,7 +2414,7 @@ if ($needFix) {
         $block = @($pinStart)
         foreach ($name in $Hosts) {
             if (-not $pinPlan.ContainsKey($name)) { continue }
-            foreach ($ip in @($pinPlan[$name] | Sort-Object { [version]$_ })) { $block += "$ip $name" }
+            foreach ($ip in @(Sort-IPv4Addresses -Addresses $pinPlan[$name])) { $block += "$ip $name" }
         }
         $block += $pinEnd
         $newText = $clean + "`r`n`r`n" + ($block -join "`r`n") + "`r`n"

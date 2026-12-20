@@ -17,6 +17,24 @@ always contains exactly the three working files:
 The workflow builds it with the same Windows PowerShell as the documented local
 command, so the released archive is byte-identical to a local rebuild.
 
+## [1.11.2] - 2026-12-20
+
+### Fixed
+
+- **`-ExtraIPs` accepts IPv4 only.** An IPv6 literal or a typo in the list is
+  now rejected before any probe or hosts write: the script lists the rejected
+  values, prints `Stopped - nothing was changed.` and exits with code `1`.
+  Valid IPv4 lists behave as before.
+- **Pin sorting never fails on a non-IPv4 line.** Pin addresses are validated
+  and sorted as IPv4; a non-IPv4 entry already in the pin block (for example an
+  IPv6 literal) is dropped instead of crashing the run, and only IPv4 addresses
+  are written to the block. The order for existing IPv4 inputs is unchanged.
+
+### Changed
+
+- **CI and release workflows use `actions/checkout@v7`** instead of `v4`,
+  removing the Node.js 20 deprecation warning.
+
 ## [1.11.1] - 2026-12-04
 
 ### Added

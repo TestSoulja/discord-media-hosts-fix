@@ -6,7 +6,7 @@ The script checks that no VPN is carrying the traffic, starts your zapret config
 
 > **This is a one-time fix.** Run it once and you are done. After that, start zapret the way you always did — `general.bat`, `service.bat` or your shortcut — and open Discord normally. Run this file again only if images break again. It is **not** a Discord launcher and **not** an everyday step. The full explanation is in [Everyday use](#everyday-use--this-file-is-not-a-discord-launcher).
 
-**Version 1.11.1** · [Changelog](CHANGELOG.md) · [Releases](https://github.com/TestSoulja/discord-media-hosts-fix/releases)
+**Version 1.11.2** · [Changelog](CHANGELOG.md) · [Releases](https://github.com/TestSoulja/discord-media-hosts-fix/releases)
 
 * [Русское описание — ниже](#русский)
 
@@ -165,8 +165,10 @@ Options (pass them through the `.bat` or call the `.ps1` from an elevated PowerS
 | `-NoPrompt` | never ask anything: no config menu, no VPN question |
 | `-HostsFile <path>` | alternate `hosts` file (for testing) |
 | `-Hosts <name...>` | hostnames to pin (default: the four Discord media hosts, including `cdn.discordapp.com`) |
-| `-ExtraIPs <ip...>` | additional candidate addresses to probe first |
+| `-ExtraIPs <ip...>` | additional candidate IPv4 addresses to probe first; only IPv4 is accepted, anything else stops the run before any probe or hosts write |
 | `-Version` | print the script version and exit (no admin rights needed) |
+
+`-ExtraIPs` accepts only IPv4 addresses. An IPv6 literal or a typo in the list stops the run with exit code `1`, lists the rejected values, prints `Stopped - nothing was changed.`, and leaves `hosts` untouched.
 
 Typical cases:
 
@@ -315,7 +317,7 @@ This is a versioned project, not a loose set of scripts.
 - Release checklist: bump `$AppVersion` → update the version line in README → add a CHANGELOG entry → commit → tag `v<version>` → push the tag.
 - Manual fallback: `powershell -ExecutionPolicy Bypass -File .\build-release.ps1 -Tag v<version>`, then upload `dist/discord-media-hosts-fix.zip` and `dist/SHA256SUMS` to the release.
 
-The current release is **v1.11.1**.
+The current release is **v1.11.2**.
 
 Version 1.10.0 never started: an unescaped `)` in the missing-`.ps1` message closed the `.bat` block and cmd rejected the whole file (`then was unexpected at this time`). If you have 1.10.0, replace it with 1.10.1. The 1.10.0 page stays up with its own archive and a warning at the top; 1.10.1 is a separate release, not a re-upload.
 
@@ -462,6 +464,8 @@ fix-discord-media.bat -IgnoreVpn                          :: ответить «
 
 `-Force` — перепроверить и перепрописать, даже если всё уже работает. Если `curl.exe` в системе нет, только с `-Force` скрипт пропишет известный список — и прямо предупредит, что проверить его не смог.
 
+`-ExtraIPs` принимает только IPv4-адреса (например, `-ExtraIPs 162.159.141.232`). IPv6-литерал или опечатка в списке останавливают запуск с кодом выхода `1` до любых проверок и записи `hosts`: скрипт перечисляет отклонённые значения, печатает `Stopped - nothing was changed.` и не меняет `hosts`.
+
 ### Когда продолжать с включённым VPN точно не помешает
 
 Если туннель несёт маршрут по умолчанию, скрипт останавливается и (при запуске через `.bat`) спрашивает, как поступить:
@@ -580,6 +584,6 @@ This one works - keeping it.
 - Порядок выпуска: поднять `$AppVersion` → обновить строку версии в README → добавить запись в CHANGELOG → коммит → тег `v<версия>` → пуш тега.
 - Запасной путь: `powershell -ExecutionPolicy Bypass -File .\build-release.ps1 -Tag v<версия>`, затем загрузить `dist/discord-media-hosts-fix.zip` и `dist/SHA256SUMS` в релиз.
 
-Текущий релиз — **v1.11.1**.
+Текущий релиз — **v1.11.2**.
 
 Версия 1.10.0 не запускалась: незаэкранированная `)` в сообщении об отсутствующем `.ps1` закрывала блок `.bat`, и cmd отвергал весь файл (`then was unexpected at this time`). Если у вас 1.10.0 — замените её на 1.10.1. Страница 1.10.0 остаётся со своим архивом и предупреждением сверху; 1.10.1 — отдельный релиз, а не перезаливка.
