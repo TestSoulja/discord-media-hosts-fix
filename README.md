@@ -1,5 +1,7 @@
 # Discord media hosts fix для Windows (zapret + hosts)
 
+> **⚠️ Развитие инструмента и обновления теперь в [Zapret Tray](https://github.com/TestSoulja/zapret-tray).** Там трей, автоподбор, проверки Discord/YouTube и обновления. Здесь остаётся движок `fix-discord-media.ps1` v1.12.0 без изменений: готовый скрипт и `remove-pins.bat` по-прежнему работают как раньше, но новых функций и исправлений в этом репозитории не будет.
+
 **Версия 1.12.0** · [Changelog](CHANGELOG.md) · [Releases](https://github.com/TestSoulja/discord-media-hosts-fix/releases)
 
 * [English description — below](#english)
@@ -331,6 +333,8 @@ MIT. Делайте что хотите, гарантий нет. См. [LICENSE
 ## English
 
 ### Discord media hosts fix for Windows (zapret + hosts)
+
+> **⚠️ Development and updates have moved to [Zapret Tray](https://github.com/TestSoulja/zapret-tray).** It provides the tray app, automatic config selection, Discord/YouTube checks and updates. This repository keeps the `fix-discord-media.ps1` v1.12.0 engine unchanged: the ready-to-use script and `remove-pins.bat` still work as before, but there will be no new features or fixes here.
 
 **Version 1.12.0** · [Changelog](CHANGELOG.md) · [Releases](https://github.com/TestSoulja/discord-media-hosts-fix/releases)
 
